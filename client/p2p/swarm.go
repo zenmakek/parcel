@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -16,8 +17,10 @@ import (
 const (
 	maxConcurrentChunks = 4
 	chunkRequestTimeout = 30 * time.Second
-	maxRetries          = 3
 )
+
+// errRefused means the peer answered but could not serve the request.
+var errRefused = errors.New("peer refused request")
 
 // Swarm manages connections to multiple peers and
 // downloads chunks from them in parallel.
@@ -49,6 +52,10 @@ func (sw *Swarm) AddPeer(pc *PeerConn) {
 // Download fetches all missing chunks from available peers in parallel.
 // Returns when all chunks are downloaded and verified.
 func (sw *Swarm) Download() error {
+	if err := sw.manifest.Validate(); err != nil {
+		return err
+	}
+
 	have := sw.store.HaveChunks(sw.manifest)
 	missing := sw.manifest.MissingChunks(have)
 
@@ -57,7 +64,7 @@ func (sw *Swarm) Download() error {
 		return nil
 	}
 
-	logx.Printf("[swarm] downloading %d chunks from %d peers", len(missing), len(sw.peers))
+	logx.Printf("[swarm] downloading %d chunks", len(missing))
 
 	// semaphore limits concurrent chunk requests
 	sem := make(chan struct{}, maxConcurrentChunks)
@@ -90,29 +97,36 @@ func (sw *Swarm) Download() error {
 	return nil
 }
 
-// fetchChunkWithRetry attempts to fetch a chunk, retrying on
-// different peers if one fails.
+// fetchChunkWithRetry tries peers until one delivers the chunk.
+// Every failure rules out a peer, so the loop always ends.
 func (sw *Swarm) fetchChunkWithRetry(chunkIndex int) error {
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		peer := sw.selectPeer(chunkIndex, attempt)
+	refused := make(map[*PeerConn]bool)
+	lastErr := errors.New("no peers connected")
+
+	for {
+		peer := sw.selectPeer(chunkIndex, refused)
 		if peer == nil {
-			return fmt.Errorf("no peers available for chunk %d", chunkIndex)
+			return fmt.Errorf("no peers left to try: %w", lastErr)
 		}
 
 		c, err := sw.fetchChunk(peer, chunkIndex)
 		if err != nil {
-			logx.Printf("[swarm] chunk %d failed from peer %s (attempt %d): %v",
-				chunkIndex, hash.Short(peer.RemotePeerID), attempt+1, err)
+			logx.Printf("[swarm] chunk %d failed from peer %s: %v",
+				chunkIndex, hash.Short(peer.RemotePeerID), err)
+			lastErr = err
+			if errors.Is(err, errRefused) {
+				refused[peer] = true // still usable for other chunks
+			} else {
+				sw.dropPeer(peer)
+			}
 			continue
 		}
 
 		if err := sw.store.WriteChunk(c); err != nil {
-			return fmt.Errorf("failed to store chunk %d: %w", chunkIndex, err)
+			return fmt.Errorf("failed to store chunk: %w", err)
 		}
-
 		return nil
 	}
-	return fmt.Errorf("chunk %d failed after %d attempts", chunkIndex, maxRetries)
 }
 
 // fetchChunk requests and verifies a single chunk from a peer.
@@ -120,7 +134,12 @@ func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 
-	err := peer.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{
+	err := peer.conn.SetDeadline(time.Now().Add(chunkRequestTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("failed to set request deadline: %w", err)
+	}
+
+	err = peer.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{
 		FileHash:   sw.manifest.FileHash,
 		ChunkIndex: chunkIndex,
 	})
@@ -128,13 +147,17 @@ func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error
 		return nil, fmt.Errorf("failed to send chunk request: %w", err)
 	}
 
-	peer.conn.(interface{ SetDeadline(time.Time) error }).SetDeadline(
-		time.Now().Add(chunkRequestTimeout),
-	)
-
 	packet, err := peer.Receive()
 	if err != nil {
 		return nil, fmt.Errorf("failed to receive chunk response: %w", err)
+	}
+
+	if packet.Type == protocol.PacketTransferError {
+		var refusal protocol.TransferErrorPayload
+		if err := protocol.DecodePayload(packet.Payload, &refusal); err != nil {
+			return nil, fmt.Errorf("failed to decode refusal: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %q", errRefused, refusal.Message)
 	}
 
 	if packet.Type != protocol.PacketChunkResponse {
@@ -146,8 +169,9 @@ func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error
 		return nil, fmt.Errorf("failed to decode chunk response: %w", err)
 	}
 
-	if resp.ChunkIndex != chunkIndex {
-		return nil, fmt.Errorf("wrong chunk index: expected %d got %d", chunkIndex, resp.ChunkIndex)
+	if resp.FileHash != sw.manifest.FileHash || resp.ChunkIndex != chunkIndex {
+		return nil, fmt.Errorf("wrong chunk: expected %d got %d of file %q",
+			chunkIndex, resp.ChunkIndex, hash.Short(resp.FileHash))
 	}
 
 	actual := hash.HashBytes(resp.Data)
@@ -170,18 +194,35 @@ func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error
 	}, nil
 }
 
-// selectPeer picks a peer for a given chunk index and attempt number.
-// Uses round-robin with attempt offset so retries use different peers.
-func (sw *Swarm) selectPeer(chunkIndex, attempt int) *PeerConn {
+// selectPeer spreads chunks across the peers that have not refused this one.
+func (sw *Swarm) selectPeer(chunkIndex int, refused map[*PeerConn]bool) *PeerConn {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	if len(sw.peers) == 0 {
+	var usable []*PeerConn
+	for _, pc := range sw.peers {
+		if !refused[pc] {
+			usable = append(usable, pc)
+		}
+	}
+	if len(usable) == 0 {
 		return nil
 	}
+	return usable[chunkIndex%len(usable)]
+}
 
-	idx := (chunkIndex + attempt) % len(sw.peers)
-	return sw.peers[idx]
+// dropPeer closes a peer after a timeout or bad reply. Later replies on
+// that connection may belong to older requests, so it cannot be reused.
+func (sw *Swarm) dropPeer(peer *PeerConn) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	for i, pc := range sw.peers {
+		if pc == peer {
+			sw.peers = append(sw.peers[:i], sw.peers[i+1:]...)
+			break
+		}
+	}
+	peer.Close()
 }
 
 // ConnectToPeers dials all peers from a peer list and adds

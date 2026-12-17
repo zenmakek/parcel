@@ -29,12 +29,25 @@ func NewListener(port string, id *identity.Identity) (*Listener, error) {
 
 // Accept blocks until an incoming peer connection is established
 // and the handshake completes. Returns an authenticated PeerConn.
+// A slow peer holds up later ones, so the Seeder uses the two steps below.
 func (l *Listener) Accept() (*PeerConn, error) {
+	conn, err := l.acceptConn()
+	if err != nil {
+		return nil, err
+	}
+	return l.authenticate(conn)
+}
+
+func (l *Listener) acceptConn() (net.Conn, error) {
 	conn, err := l.listener.Accept()
 	if err != nil {
 		return nil, fmt.Errorf("failed to accept connection: %w", err)
 	}
+	return conn, nil
+}
 
+// authenticate runs the handshake, closing conn if it fails.
+func (l *Listener) authenticate(conn net.Conn) (*PeerConn, error) {
 	pc, err := handshake(conn, l.id)
 	if err != nil {
 		conn.Close()
