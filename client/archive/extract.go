@@ -83,11 +83,12 @@ func ExtractArchive(archivePath string, destDir string) error {
 }
 
 func validateTarPath(path string) error {
-	if strings.Contains(path, "..") {
-		return fmt.Errorf("path traversal detected: %s", path)
-	}
-	if filepath.IsAbs(path) {
+	// filepath.IsAbs misses rooted paths like "/etc/passwd" on Windows
+	if strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`) {
 		return fmt.Errorf("absolute path rejected: %s", path)
+	}
+	if !filepath.IsLocal(path) {
+		return fmt.Errorf("path escapes destination: %s", path)
 	}
 	return nil
 }
