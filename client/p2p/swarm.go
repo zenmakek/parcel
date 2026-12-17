@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/shared/chunk"
 	"github.com/zenmakek/parcel/shared/hash"
@@ -42,7 +43,7 @@ func (sw *Swarm) AddPeer(pc *PeerConn) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	sw.peers = append(sw.peers, pc)
-	fmt.Printf("[swarm] added peer %s (%d total)\n", pc.RemotePeerID[:12], len(sw.peers))
+	logx.Printf("[swarm] added peer %s (%d total)", hash.Short(pc.RemotePeerID), len(sw.peers))
 }
 
 // Download fetches all missing chunks from available peers in parallel.
@@ -52,11 +53,11 @@ func (sw *Swarm) Download() error {
 	missing := sw.manifest.MissingChunks(have)
 
 	if len(missing) == 0 {
-		fmt.Println("[swarm] all chunks already present")
+		logx.Printf("[swarm] all chunks already present")
 		return nil
 	}
 
-	fmt.Printf("[swarm] downloading %d chunks from %d peers\n", len(missing), len(sw.peers))
+	logx.Printf("[swarm] downloading %d chunks from %d peers", len(missing), len(sw.peers))
 
 	// semaphore limits concurrent chunk requests
 	sem := make(chan struct{}, maxConcurrentChunks)
@@ -85,7 +86,7 @@ func (sw *Swarm) Download() error {
 		}
 	}
 
-	fmt.Printf("[swarm] all %d chunks downloaded\n", len(missing))
+	logx.Printf("[swarm] all %d chunks downloaded", len(missing))
 	return nil
 }
 
@@ -100,8 +101,8 @@ func (sw *Swarm) fetchChunkWithRetry(chunkIndex int) error {
 
 		c, err := sw.fetchChunk(peer, chunkIndex)
 		if err != nil {
-			fmt.Printf("[swarm] chunk %d failed from peer %s (attempt %d): %v\n",
-				chunkIndex, peer.RemotePeerID[:12], attempt+1, err)
+			logx.Printf("[swarm] chunk %d failed from peer %s (attempt %d): %v",
+				chunkIndex, hash.Short(peer.RemotePeerID), attempt+1, err)
 			continue
 		}
 
@@ -193,7 +194,7 @@ func (sw *Swarm) ConnectToPeers(peers []protocol.PeerInfo) {
 			defer wg.Done()
 			pc, err := Connect(info.Address, sw.id)
 			if err != nil {
-				fmt.Printf("[swarm] failed to connect to peer %s: %v\n", info.PeerID[:12], err)
+				logx.Printf("[swarm] failed to connect to peer %s: %v", hash.Short(info.PeerID), err)
 				return
 			}
 			sw.AddPeer(pc)

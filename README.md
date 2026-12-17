@@ -80,6 +80,21 @@ v2.0: Sender ↔ DHT ↔ Receiver (hash, direct P2P)
 
 ---
 
+## Configuration
+
+Set these environment variables to use your own server or change the peer port:
+
+| Variable | Default | Purpose |
+| :------- | :------ | :------ |
+| `PARCEL_RELAY` | `139.59.60.82:8080` | Relay server |
+| `PARCEL_TRACKER` | relay host, port `9090` | Tracker server |
+| `PARCEL_STUN` | relay host, port `3478` | STUN server |
+| `PARCEL_P2P_PORT` | `9000` | Port for incoming peer connections |
+
+Logs are written to `~/.parcel/logs/parcel.log`.
+
+---
+
 ## Self-host the server
 
 ```bash

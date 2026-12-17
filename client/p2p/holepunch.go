@@ -7,15 +7,15 @@ import (
 	"time"
 
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-const stunServer = "139.59.60.82:3478"
-
-// DiscoverPublicAddress connects to the STUN server and returns
+// DiscoverPublicAddress connects to the STUN server at stunAddr and returns
 // our observed public IP:port — what the internet sees us as.
-func DiscoverPublicAddress(id *identity.Identity) (string, error) {
-	conn, err := net.DialTimeout("tcp", stunServer, 5*time.Second)
+func DiscoverPublicAddress(stunAddr string, id *identity.Identity) (string, error) {
+	conn, err := net.DialTimeout("tcp", stunAddr, 5*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("failed to connect to STUN server: %w", err)
 	}
@@ -49,7 +49,7 @@ func DiscoverPublicAddress(id *identity.Identity) (string, error) {
 		return "", fmt.Errorf("failed to decode STUN payload: %w", err)
 	}
 
-	fmt.Printf("[p2p] public address: %s\n", resp.ObservedAddress)
+	logx.Printf("[p2p] public address: %s", resp.ObservedAddress)
 	return resp.ObservedAddress, nil
 }
 
@@ -60,11 +60,11 @@ func HolePunch(peerAddress string, connectAt time.Time, id *identity.Identity) (
 	// wait until the coordinated connect time
 	waitDuration := time.Until(connectAt)
 	if waitDuration > 0 {
-		fmt.Printf("[p2p] hole punch in %dms...\n", waitDuration.Milliseconds())
+		logx.Printf("[p2p] hole punch in %dms...", waitDuration.Milliseconds())
 		time.Sleep(waitDuration)
 	}
 
-	fmt.Printf("[p2p] attempting hole punch to %s\n", peerAddress)
+	logx.Printf("[p2p] attempting hole punch to %s", peerAddress)
 
 	// attempt connection — both peers do this simultaneously
 	conn, err := net.DialTimeout("tcp", peerAddress, 5*time.Second)
@@ -78,7 +78,7 @@ func HolePunch(peerAddress string, connectAt time.Time, id *identity.Identity) (
 		return nil, fmt.Errorf("hole punch handshake failed: %w", err)
 	}
 
-	fmt.Printf("[p2p] hole punch succeeded to %s\n", pc.RemotePeerID[:12])
+	logx.Printf("[p2p] hole punch succeeded to %s", hash.Short(pc.RemotePeerID))
 	return pc, nil
 }
 
@@ -93,7 +93,7 @@ func Connect(peerAddress string, id *identity.Identity) (*PeerConn, error) {
 		return pc, nil
 	}
 
-	fmt.Printf("[p2p] direct failed, attempting hole punch\n")
+	logx.Printf("[p2p] direct failed, attempting hole punch")
 
 	// hole punch — coordinate via tracker in production
 	// for now attempt with 500ms delay as coordination

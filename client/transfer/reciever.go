@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/utils"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
@@ -69,7 +70,7 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 		return "", false, fmt.Errorf("failed to decode transfer init payload: %w", err)
 	}
 
-	fmt.Printf("  Incoming: %s (%d bytes)\n", initPayload.Filename, initPayload.Size)
+	logx.Printf("[transfer] incoming: %s (%d bytes)", initPayload.Filename, initPayload.Size)
 
 	destPath := resolveDestPath(downloadDir, initPayload.Filename)
 
@@ -79,14 +80,14 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 	}
 	defer outFile.Close()
 
-	progress := utils.NewProgressReader(conn, initPayload.Size, "Receiving")
+	progress := utils.NewProgressReader(conn, initPayload.Size, nil)
 
 	received, err := io.CopyN(outFile, progress, initPayload.Size)
 	if err != nil && err != io.EOF {
 		return "", false, fmt.Errorf("failed to receive file: %w", err)
 	}
 
-	fmt.Printf("  Received %d bytes.\n", received)
+	logx.Printf("[transfer] received %d bytes", received)
 	return destPath, initPayload.IsArchive, nil
 }
 

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zenmakek/parcel/client/logx"
 )
 
 func CompressFolder(sourcePath string, destPath string) error {
@@ -86,7 +88,7 @@ func CompressFolder(sourcePath string, destPath string) error {
 	}
 
 	_ = baseDir
-	fmt.Printf("  [archive] compressed: %s → %s\n", sourcePath, destPath)
+	logx.Printf("[archive] compressed: %s → %s", sourcePath, destPath)
 	return nil
 }
 
@@ -103,6 +105,6 @@ func CleanupArchive(path string) error {
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("failed to delete archive: %w", err)
 	}
-	fmt.Printf("  [archive] cleaned up: %s\n", path)
+	logx.Printf("[archive] cleaned up: %s", path)
 	return nil
 }

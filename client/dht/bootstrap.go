@@ -6,37 +6,32 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
-
-// BootstrapNode is a well-known node used to join the DHT network.
-// Your DigitalOcean/Oracle server acts as the bootstrap node.
-var DefaultBootstrapNodes = []string{
-	"139.59.60.82:9090",
-}
 
 // Bootstrap contacts known bootstrap nodes and populates
 // the routing table with their peers.
 func (d *DHT) Bootstrap(bootstrapAddrs []string) error {
 	if len(bootstrapAddrs) == 0 {
-		bootstrapAddrs = DefaultBootstrapNodes
+		return fmt.Errorf("no bootstrap nodes given")
 	}
 
 	joined := 0
 	for _, addr := range bootstrapAddrs {
 		if err := d.pingNode(addr); err != nil {
-			fmt.Printf("[dht] bootstrap node unreachable: %s (%v)\n", addr, err)
+			logx.Printf("[dht] bootstrap node unreachable: %s (%v)", addr, err)
 			continue
 		}
 		joined++
-		fmt.Printf("[dht] bootstrapped via %s\n", addr)
+		logx.Printf("[dht] bootstrapped via %s", addr)
 	}
 
 	if joined == 0 {
 		return fmt.Errorf("could not reach any bootstrap nodes")
 	}
 
-	fmt.Printf("[dht] routing table has %d nodes\n", d.table.Size())
+	logx.Printf("[dht] routing table has %d nodes", d.table.Size())
 	return nil
 }
 
@@ -102,7 +97,7 @@ func (d *DHT) Serve(port string) error {
 	}
 	defer ln.Close()
 
-	fmt.Printf("[dht] serving on :%s\n", port)
+	logx.Printf("[dht] serving on :%s", port)
 
 	for {
 		conn, err := ln.Accept()

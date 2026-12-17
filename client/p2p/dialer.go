@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/shared/hash"
 )
 
 const dialTimeout = 10 * time.Second
@@ -24,7 +26,7 @@ func Dial(address string, id *identity.Identity) (*PeerConn, error) {
 		return nil, fmt.Errorf("handshake failed with %s: %w", address, err)
 	}
 
-	fmt.Printf("[p2p] connected to peer %s at %s\n", pc.RemotePeerID[:12], address)
+	logx.Printf("[p2p] connected to peer %s at %s", hash.Short(pc.RemotePeerID), address)
 	return pc, nil
 }
 
@@ -33,7 +35,7 @@ func Dial(address string, id *identity.Identity) (*PeerConn, error) {
 func DialWithFallback(address string, id *identity.Identity) (*PeerConn, error) {
 	pc, err := Dial(address, id)
 	if err != nil {
-		fmt.Printf("[p2p] direct connection failed: %v — will fall back to relay\n", err)
+		logx.Printf("[p2p] direct connection failed: %v — will fall back to relay", err)
 		return nil, err
 	}
 	return pc, nil

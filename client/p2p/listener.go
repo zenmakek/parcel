@@ -5,9 +5,9 @@ import (
 	"net"
 
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/shared/hash"
 )
-
-const DefaultP2PPort = "9000"
 
 // Listener accepts incoming peer connections on a TCP port.
 type Listener struct {
@@ -18,16 +18,12 @@ type Listener struct {
 
 // NewListener creates a Listener on the given port.
 func NewListener(port string, id *identity.Identity) (*Listener, error) {
-	if port == "" {
-		port = DefaultP2PPort
-	}
-
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on port %s: %w", port, err)
 	}
 
-	fmt.Printf("[p2p] listening for peers on :%s\n", port)
+	logx.Printf("[p2p] listening for peers on :%s", port)
 	return &Listener{listener: ln, id: id, Port: port}, nil
 }
 
@@ -45,7 +41,7 @@ func (l *Listener) Accept() (*PeerConn, error) {
 		return nil, fmt.Errorf("handshake failed: %w", err)
 	}
 
-	fmt.Printf("[p2p] accepted peer %s from %s\n", pc.RemotePeerID[:12], conn.RemoteAddr())
+	logx.Printf("[p2p] accepted peer %s from %s", hash.Short(pc.RemotePeerID), conn.RemoteAddr())
 	return pc, nil
 }
 

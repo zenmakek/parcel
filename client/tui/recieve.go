@@ -31,19 +31,20 @@ type receiveResultMsg struct {
 }
 
 type ReceiveModel struct {
+	relayAddr string
 	state     receiveState
 	input     textinput.Model
 	errorMsg  string
 	savedPath string
 }
 
-func NewReceiveModel() ReceiveModel {
+func NewReceiveModel(relayAddr string) ReceiveModel {
 	ti := textinput.New()
 	ti.Placeholder = "64-character file hash"
 	ti.Focus()
 	ti.Width = 66
 	ti.CharLimit = 64
-	return ReceiveModel{state: receiveStateInput, input: ti}
+	return ReceiveModel{relayAddr: relayAddr, state: receiveStateInput, input: ti}
 }
 
 func (m ReceiveModel) Init() tea.Cmd { return textinput.Blink }
@@ -92,12 +93,7 @@ func (m ReceiveModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m ReceiveModel) startReceive(fileHash string) tea.Cmd {
 	return func() tea.Msg {
-		relayAddr := os.Getenv("PARCEL_RELAY")
-		if relayAddr == "" {
-			relayAddr = "localhost:8080"
-		}
-
-		conn, err := net.Dial("tcp", relayAddr)
+		conn, err := net.Dial("tcp", m.relayAddr)
 		if err != nil {
 			return receiveResultMsg{err: fmt.Errorf("could not connect to relay: %w", err)}
 		}
