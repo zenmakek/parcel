@@ -1,11 +1,18 @@
 package tracker
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
 
-const peerTTL = 30 * time.Minute
+const (
+	peerTTL         = 30 * time.Minute
+	maxPeersPerFile = 200
+	maxEntries      = 100000
+)
+
+var errFull = errors.New("tracker is full for this file or overall")
 
 type PeerEntry struct {
 	PeerID    string
@@ -19,6 +26,7 @@ type PeerEntry struct {
 type PeerStore struct {
 	mu    sync.RWMutex
 	peers map[string][]*PeerEntry // file_hash → peers
+	total int                     // entries across all files
 }
 
 func NewPeerStore() *PeerStore {
@@ -29,7 +37,8 @@ func NewPeerStore() *PeerStore {
 	return ps
 }
 
-func (ps *PeerStore) Announce(entry *PeerEntry) {
+// Announce adds or refreshes a peer. It fails when a size cap is reached.
+func (ps *PeerStore) Announce(entry *PeerEntry) error {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
@@ -40,13 +49,20 @@ func (ps *PeerStore) Announce(entry *PeerEntry) {
 		if e.PeerID == entry.PeerID {
 			e.Address = entry.Address
 			e.SeenAt = time.Now()
-			return
+			return nil
 		}
 	}
 
+	if len(existing) >= maxPeersPerFile || ps.total >= maxEntries {
+		return errFull
+	}
+
 	ps.peers[entry.FileHash] = append(existing, entry)
+	ps.total++
+	return nil
 }
 
+// Lookup returns copies, since Announce updates entries in place.
 func (ps *PeerStore) Lookup(fileHash string) []*PeerEntry {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
@@ -57,7 +73,8 @@ func (ps *PeerStore) Lookup(fileHash string) []*PeerEntry {
 
 	for _, e := range entries {
 		if now.Sub(e.SeenAt) < peerTTL {
-			result = append(result, e)
+			entry := *e
+			result = append(result, &entry)
 		}
 	}
 	return result
@@ -73,6 +90,11 @@ func (ps *PeerStore) Remove(fileHash, peerID string) {
 		if e.PeerID != peerID {
 			filtered = append(filtered, e)
 		}
+	}
+	ps.total -= len(entries) - len(filtered)
+	if len(filtered) == 0 {
+		delete(ps.peers, fileHash)
+		return
 	}
 	ps.peers[fileHash] = filtered
 }
@@ -91,6 +113,7 @@ func (ps *PeerStore) cleanupLoop() {
 					active = append(active, e)
 				}
 			}
+			ps.total -= len(entries) - len(active)
 			if len(active) == 0 {
 				delete(ps.peers, hash)
 			} else {

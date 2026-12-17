@@ -46,7 +46,7 @@ func (s *Server) handle(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	reader := bufio.NewReader(conn)
 
-	line, err := reader.ReadString('\n')
+	line, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		return
 	}
