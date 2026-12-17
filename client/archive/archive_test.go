@@ -91,17 +91,26 @@ func TestCleanupRefusesNonArchive(t *testing.T) {
 }
 
 func TestValidateTarPath(t *testing.T) {
-	if err := validateTarPath("../etc/passwd"); err == nil {
-		t.Fatal("expected error for path traversal")
+	tests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{"parent traversal", "../etc/passwd", true},
+		{"nested traversal", "subdir/../../etc/passwd", true},
+		{"slash-rooted", "/etc/passwd", true},
+		{"backslash-rooted", `\Windows\System32\evil.dll`, true},
+		{"safe nested path", "subdir/file.txt", false},
+		{"directory entry", "subdir/", false},
+		{"dots in filename", "notes..v2.txt", false},
 	}
 
-	if err := validateTarPath("/etc/passwd"); err == nil {
-		t.Fatal("expected error for absolute path")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTarPath(tt.path)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateTarPath(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
+			}
+		})
 	}
-
-	if err := validateTarPath("subdir/file.txt"); err != nil {
-		t.Errorf("expected no error for safe path, got: %v", err)
-	}
-
-	t.Log("path validation works correctly")
 }
