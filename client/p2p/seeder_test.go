@@ -106,9 +106,14 @@ func TestSeederServesManifest(t *testing.T) {
 		TotalSize:   1024 * 1024,
 		ChunkSize:   chunk.DefaultChunkSize,
 		ChunkCount:  4,
-		ChunkHashes: []string{"aaa", "bbb", "ccc", "ddd"},
+		ChunkHashes: []string{
+			hash.HashBytes([]byte("a")), hash.HashBytes([]byte("b")),
+			hash.HashBytes([]byte("c")), hash.HashBytes([]byte("d")),
+		},
 	}
-	s.WriteManifest(manifest)
+	if err := s.WriteManifest(manifest); err != nil {
+		t.Fatalf("failed to write manifest: %v", err)
+	}
 
 	seeder, err := NewSeeder("19021", s, seederID)
 	if err != nil {

@@ -40,7 +40,7 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 		return "", false, fmt.Errorf("failed to send OTP join: %w", err)
 	}
 
-	metaRaw, err := reader.ReadString('\n')
+	metaRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to read transfer init: %w", err)
 	}
@@ -70,6 +70,10 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 		return "", false, fmt.Errorf("failed to decode transfer init payload: %w", err)
 	}
 
+	if initPayload.Size < 0 {
+		return "", false, fmt.Errorf("invalid file size: %d", initPayload.Size)
+	}
+
 	logx.Printf("[transfer] incoming: %s (%d bytes)", initPayload.Filename, initPayload.Size)
 
 	destPath := resolveDestPath(downloadDir, initPayload.Filename)
@@ -78,13 +82,17 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 	if err != nil {
 		return "", false, fmt.Errorf("failed to create destination file: %w", err)
 	}
-	defer outFile.Close()
 
-	progress := utils.NewProgressReader(conn, initPayload.Size, nil)
+	// read from reader, not conn: it may already hold the first file bytes
+	progress := utils.NewProgressReader(reader, initPayload.Size, nil)
 
 	received, err := io.CopyN(outFile, progress, initPayload.Size)
-	if err != nil && err != io.EOF {
-		return "", false, fmt.Errorf("failed to receive file: %w", err)
+	if closeErr := outFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(destPath)
+		return "", false, fmt.Errorf("received %d of %d bytes: %w", received, initPayload.Size, err)
 	}
 
 	logx.Printf("[transfer] received %d bytes", received)
@@ -92,6 +100,7 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 }
 
 func resolveDestPath(dir string, filename string) string {
+	filename = SafeFilename(filename)
 	base := strings.TrimSuffix(filename, filepath.Ext(filename))
 	ext := filepath.Ext(filename)
 

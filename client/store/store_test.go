@@ -181,11 +181,15 @@ func TestDeleteChunksWithSharing(t *testing.T) {
 
 	manifest1 := &chunk.Manifest{
 		FileHash:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TotalSize:   int64(len(sharedData)),
+		ChunkSize:   chunk.DefaultChunkSize,
 		ChunkHashes: []string{sharedChunk.Hash},
 		ChunkCount:  1,
 	}
 	manifest2 := &chunk.Manifest{
 		FileHash:    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		TotalSize:   int64(len(sharedData)),
+		ChunkSize:   chunk.DefaultChunkSize,
 		ChunkHashes: []string{sharedChunk.Hash},
 		ChunkCount:  1,
 	}

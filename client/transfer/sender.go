@@ -27,7 +27,7 @@ func SendFile(conn net.Conn, meta *Metadata) error {
 		return fmt.Errorf("failed to send hello: %w", err)
 	}
 
-	ackRaw, err := reader.ReadString('\n')
+	ackRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		return fmt.Errorf("failed to read OTP ack: %w", err)
 	}
@@ -61,7 +61,7 @@ func SendFile(conn net.Conn, meta *Metadata) error {
 		return fmt.Errorf("failed to send transfer init: %w", err)
 	}
 
-	readyRaw, err := reader.ReadString('\n')
+	readyRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		return fmt.Errorf("failed to read transfer ready: %w", err)
 	}
