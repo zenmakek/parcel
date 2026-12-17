@@ -5,7 +5,9 @@ import (
 	"sync"
 
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/store"
+	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
@@ -39,7 +41,7 @@ func NewSeeder(port string, s *store.Store, id *identity.Identity) (*Seeder, err
 // Start begins accepting peer connections and serving chunks.
 // Runs until Stop is called.
 func (sd *Seeder) Start() {
-	fmt.Printf("[seeder] serving on :%s\n", sd.listener.Port)
+	logx.Printf("[seeder] serving on :%s", sd.listener.Port)
 	go sd.acceptLoop()
 }
 
@@ -57,7 +59,7 @@ func (sd *Seeder) acceptLoop() {
 			case <-sd.done:
 				return
 			default:
-				fmt.Printf("[seeder] accept error: %v\n", err)
+				logx.Printf("[seeder] accept error: %v", err)
 				continue
 			}
 		}
@@ -66,7 +68,7 @@ func (sd *Seeder) acceptLoop() {
 		sd.active[pc.RemotePeerID] = pc
 		sd.mu.Unlock()
 
-		fmt.Printf("[seeder] peer connected: %s\n", pc.RemotePeerID[:12])
+		logx.Printf("[seeder] peer connected: %s", hash.Short(pc.RemotePeerID))
 		go sd.servePeer(pc)
 	}
 }
@@ -77,7 +79,7 @@ func (sd *Seeder) servePeer(pc *PeerConn) {
 		delete(sd.active, pc.RemotePeerID)
 		sd.mu.Unlock()
 		pc.Close()
-		fmt.Printf("[seeder] peer disconnected: %s\n", pc.RemotePeerID[:12])
+		logx.Printf("[seeder] peer disconnected: %s", hash.Short(pc.RemotePeerID))
 	}()
 
 	for {
@@ -94,7 +96,7 @@ func (sd *Seeder) servePeer(pc *PeerConn) {
 		case protocol.PacketBitfield:
 			sd.handleBitfield(pc, packet)
 		default:
-			fmt.Printf("[seeder] unknown packet from %s: %s\n", pc.RemotePeerID[:12], packet.Type)
+			logx.Printf("[seeder] unknown packet from %s: %s", hash.Short(pc.RemotePeerID), packet.Type)
 		}
 	}
 }
@@ -102,25 +104,25 @@ func (sd *Seeder) servePeer(pc *PeerConn) {
 func (sd *Seeder) handleChunkRequest(pc *PeerConn, packet *protocol.Packet) {
 	var req protocol.ChunkRequestPayload
 	if err := protocol.DecodePayload(packet.Payload, &req); err != nil {
-		fmt.Printf("[seeder] bad chunk request: %v\n", err)
+		logx.Printf("[seeder] bad chunk request: %v", err)
 		return
 	}
 
 	manifest, ok := sd.store.GetManifest(req.FileHash)
 	if !ok {
-		fmt.Printf("[seeder] manifest not found for hash %s\n", req.FileHash[:12])
+		logx.Printf("[seeder] manifest not found for hash %s", hash.Short(req.FileHash))
 		return
 	}
 
 	if req.ChunkIndex >= len(manifest.ChunkHashes) {
-		fmt.Printf("[seeder] chunk index %d out of range\n", req.ChunkIndex)
+		logx.Printf("[seeder] chunk index %d out of range", req.ChunkIndex)
 		return
 	}
 
 	chunkHash := manifest.ChunkHashes[req.ChunkIndex]
 	c, err := sd.store.ReadChunk(chunkHash, req.ChunkIndex)
 	if err != nil {
-		fmt.Printf("[seeder] failed to read chunk %d: %v\n", req.ChunkIndex, err)
+		logx.Printf("[seeder] failed to read chunk %d: %v", req.ChunkIndex, err)
 		return
 	}
 
@@ -131,23 +133,23 @@ func (sd *Seeder) handleChunkRequest(pc *PeerConn, packet *protocol.Packet) {
 		Data:       c.Data,
 	})
 	if err != nil {
-		fmt.Printf("[seeder] failed to send chunk %d: %v\n", req.ChunkIndex, err)
+		logx.Printf("[seeder] failed to send chunk %d: %v", req.ChunkIndex, err)
 		return
 	}
 
-	fmt.Printf("[seeder] served chunk %d to %s\n", req.ChunkIndex, pc.RemotePeerID[:12])
+	logx.Printf("[seeder] served chunk %d to %s", req.ChunkIndex, hash.Short(pc.RemotePeerID))
 }
 
 func (sd *Seeder) handleManifestRequest(pc *PeerConn, packet *protocol.Packet) {
 	var req protocol.ManifestRequestPayload
 	if err := protocol.DecodePayload(packet.Payload, &req); err != nil {
-		fmt.Printf("[seeder] bad manifest request: %v\n", err)
+		logx.Printf("[seeder] bad manifest request: %v", err)
 		return
 	}
 
 	manifest, ok := sd.store.GetManifest(req.FileHash)
 	if !ok {
-		fmt.Printf("[seeder] manifest not found: %s\n", req.FileHash[:12])
+		logx.Printf("[seeder] manifest not found: %s", hash.Short(req.FileHash))
 		return
 	}
 
@@ -161,17 +163,17 @@ func (sd *Seeder) handleManifestRequest(pc *PeerConn, packet *protocol.Packet) {
 		IsArchive:   manifest.IsArchive,
 	})
 	if err != nil {
-		fmt.Printf("[seeder] failed to send manifest: %v\n", err)
+		logx.Printf("[seeder] failed to send manifest: %v", err)
 		return
 	}
 
-	fmt.Printf("[seeder] served manifest %s to %s\n", req.FileHash[:12], pc.RemotePeerID[:12])
+	logx.Printf("[seeder] served manifest %s to %s", hash.Short(req.FileHash), hash.Short(pc.RemotePeerID))
 }
 
 func (sd *Seeder) handleBitfield(pc *PeerConn, packet *protocol.Packet) {
 	var bf protocol.BitfieldPayload
 	if err := protocol.DecodePayload(packet.Payload, &bf); err != nil {
-		fmt.Printf("[seeder] bad bitfield: %v\n", err)
+		logx.Printf("[seeder] bad bitfield: %v", err)
 		return
 	}
 
@@ -204,7 +206,7 @@ func (sd *Seeder) Stop() {
 		pc.Close()
 	}
 	sd.active = make(map[string]*PeerConn)
-	fmt.Println("[seeder] stopped")
+	logx.Printf("[seeder] stopped")
 }
 
 // ActivePeers returns the number of currently connected peers.

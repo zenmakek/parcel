@@ -14,22 +14,24 @@ const (
 )
 
 type App struct {
-	current screen
-	home    HomeModel
-	send    SendModel
-	receive ReceiveModel
-	seeds   SeedsModel
-	width   int
-	height  int
+	current   screen
+	relayAddr string
+	home      HomeModel
+	send      SendModel
+	receive   ReceiveModel
+	seeds     SeedsModel
+	width     int
+	height    int
 }
 
-func NewApp(peerID string, storeSize int64) App {
+func NewApp(peerID string, storeSize int64, relayAddr string) App {
 	return App{
-		current: screenHome,
-		home:    NewHomeModel(peerID, storeSize),
-		send:    NewSendModel(),
-		receive: NewReceiveModel(),
-		seeds:   NewSeedsModel(),
+		current:   screenHome,
+		relayAddr: relayAddr,
+		home:      NewHomeModel(peerID, storeSize),
+		send:      NewSendModel(relayAddr),
+		receive:   NewReceiveModel(relayAddr),
+		seeds:     NewSeedsModel(),
 	}
 }
 
@@ -47,8 +49,8 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.to {
 		case screenHome:
 			a.current = screenHome
-			a.send = NewSendModel()
-			a.receive = NewReceiveModel()
+			a.send = NewSendModel(a.relayAddr)
+			a.receive = NewReceiveModel(a.relayAddr)
 		case screenSend:
 			a.current = screenSend
 		case screenReceive:

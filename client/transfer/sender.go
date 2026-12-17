@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/utils"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
@@ -43,15 +44,8 @@ func SendFile(conn net.Conn, meta *Metadata) error {
 
 	otp := ackPayload.Message
 
-	fmt.Println()
-	fmt.Println("  ┌─────────────────────────────┐")
-	fmt.Println("  │                             │")
-	fmt.Printf("  │   Your OTP:   %s        │\n", otp)
-	fmt.Println("  │                             │")
-	fmt.Println("  └─────────────────────────────┘")
-	fmt.Println()
-	fmt.Println("  Share this code with the receiver.")
-	fmt.Println("  Waiting for them to connect...")
+	// logged because the TUI cannot show it yet
+	logx.Printf("[transfer] OTP %s issued, waiting for receiver", otp)
 
 	transferInit, err := protocol.Encode(protocol.PacketTransferInit, protocol.TransferInitPayload{
 		OTP:       otp,
@@ -90,8 +84,7 @@ func SendFile(conn net.Conn, meta *Metadata) error {
 		return fmt.Errorf("unexpected packet type: %s", readyPacket.Type)
 	}
 
-	fmt.Println("  Receiver connected. Transferring...")
-	fmt.Println()
+	logx.Printf("[transfer] receiver connected, sending %s", meta.Filename)
 
 	file, err := os.Open(meta.OriginalPath)
 	if err != nil {
@@ -99,13 +92,13 @@ func SendFile(conn net.Conn, meta *Metadata) error {
 	}
 	defer file.Close()
 
-	progress := utils.NewProgressReader(file, meta.Size, "Sending")
+	progress := utils.NewProgressReader(file, meta.Size, nil)
 
 	written, err := io.Copy(conn, progress)
 	if err != nil {
 		return fmt.Errorf("failed to stream file: %w", err)
 	}
 
-	fmt.Printf("  Sent %d bytes.\n", written)
+	logx.Printf("[transfer] sent %d bytes", written)
 	return nil
 }

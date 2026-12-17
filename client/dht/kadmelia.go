@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
@@ -64,7 +66,7 @@ func (d *DHT) Announce(fileHash string) {
 		}
 	}
 	d.announces[fileHash] = append(d.announces[fileHash], d.self.Address)
-	fmt.Printf("[dht] announced: hash=%s\n", fileHash[:12])
+	logx.Printf("[dht] announced: hash=%s", hash.Short(fileHash))
 }
 
 // FindPeers returns known peers that have announced the given file hash.
@@ -75,7 +77,7 @@ func (d *DHT) FindPeers(fileHash string) ([]string, error) {
 	d.mu.RUnlock()
 
 	if len(local) > 0 {
-		fmt.Printf("[dht] found %d local peers for %s\n", len(local), fileHash[:12])
+		logx.Printf("[dht] found %d local peers for %s", len(local), hash.Short(fileHash))
 		return local, nil
 	}
 

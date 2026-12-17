@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/zenmakek/parcel/client/logx"
 )
 
 const (
@@ -49,7 +51,7 @@ func generate(privPath, pubPath string) (*KeyPair, error) {
 		return nil, err
 	}
 
-	fmt.Println("  [identity] new keypair generated")
+	logx.Printf("[identity] new keypair generated")
 	return &KeyPair{Private: priv, Public: pub}, nil
 }
 

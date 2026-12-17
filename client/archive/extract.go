@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zenmakek/parcel/client/logx"
 )
 
 const maxFileSize = 100 * 1024 * 1024 // 100MB
@@ -74,11 +76,11 @@ func ExtractArchive(archivePath string, destDir string) error {
 			outFile.Close()
 
 		default:
-			fmt.Printf("  [archive] skipping unsupported entry type: %s\n", header.Name)
+			logx.Printf("[archive] skipping unsupported entry type: %s", header.Name)
 		}
 	}
 
-	fmt.Printf("  [archive] extracted: %s → %s\n", archivePath, destDir)
+	logx.Printf("[archive] extracted: %s → %s", archivePath, destDir)
 	return nil
 }
 

@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"net"
-	"os"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -26,6 +25,7 @@ const (
 )
 
 type SendModel struct {
+	relayAddr string
 	state    sendState
 	input    textinput.Model
 	meta     *transfer.Metadata
@@ -45,13 +45,13 @@ type sendDoneMsg struct {
 	err   error
 }
 
-func NewSendModel() SendModel {
+func NewSendModel(relayAddr string) SendModel {
 	ti := textinput.New()
 	ti.Placeholder = "/path/to/file or folder"
 	ti.Focus()
 	ti.Width = 40
 	ti.CharLimit = 256
-	return SendModel{state: sendStateInput, input: ti}
+	return SendModel{relayAddr: relayAddr, state: sendStateInput, input: ti}
 }
 
 func (m SendModel) Init() tea.Cmd { return textinput.Blink }
@@ -155,12 +155,7 @@ func (m SendModel) hashFile() tea.Cmd {
 
 func (m SendModel) startSeed() tea.Cmd {
 	return func() tea.Msg {
-		relayAddr := os.Getenv("PARCEL_RELAY")
-		if relayAddr == "" {
-			relayAddr = "localhost:8080"
-		}
-
-		conn, err := net.Dial("tcp", relayAddr)
+		conn, err := net.Dial("tcp", m.relayAddr)
 		if err != nil {
 			return sendDoneMsg{err: fmt.Errorf("could not connect to relay: %w", err)}
 		}
