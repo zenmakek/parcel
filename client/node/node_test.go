@@ -6,11 +6,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,6 +212,96 @@ func TestShareAndFetchDirect(t *testing.T) {
 		t.Errorf("b's files: %+v", files)
 	}
 	checkServerSawNothing(t, srv, m.FileHash)
+}
+
+func TestFetchSizes(t *testing.T) {
+	srv := servertest.Start(t)
+	a, b := newNode(t, srv), newNode(t, srv)
+	for _, size := range []int{0, 1, chunk.DefaultChunkSize, chunk.DefaultChunkSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), fmt.Sprintf("file-%d.bin", size))
+			data := writeFile(t, src, size)
+			m := share(t, a, src)
+			waitListed(t, srv, m.FileHash, 1)
+
+			path, err := b.Fetch(context.Background(), m.FileHash, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, path, data)
+		})
+	}
+}
+
+// fetchAndInterrupt downloads fileHash with b, calling interrupt once the
+// first bytes arrive, and checks the whole file still arrives.
+func fetchAndInterrupt(t *testing.T, b *Node, fileHash string, want []byte, interrupt func()) progressLog {
+	t.Helper()
+	var once sync.Once
+	var interrupted atomic.Bool
+	var log progressLog
+	path, err := b.Fetch(context.Background(), fileHash, func(p Progress) {
+		log.add(p)
+		if p.Stage == Downloading && p.Bytes > 0 {
+			once.Do(func() { interrupt(); interrupted.Store(true) })
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !interrupted.Load() {
+		t.Fatal("the download finished before it could be interrupted")
+	}
+	checkFile(t, path, want)
+	return log
+}
+
+func TestFetchCarriesOnWhenASeederLeaves(t *testing.T) {
+	srv := servertest.Start(t)
+	a, c, b := newNode(t, srv), newNode(t, srv), newNode(t, srv)
+	src := filepath.Join(t.TempDir(), "film.mp4")
+	data := writeFile(t, src, 40*chunk.DefaultChunkSize)
+	m := share(t, a, src)
+	share(t, c, src)
+	waitListed(t, srv, m.FileHash, 2)
+
+	// a quits partway through, and c serves the rest
+	fetchAndInterrupt(t, b, m.FileHash, data, a.Close)
+}
+
+func TestDirectTransferSurvivesServerRestart(t *testing.T) {
+	srv := servertest.Start(t)
+	a, b := newNode(t, srv), newNode(t, srv)
+	src := filepath.Join(t.TempDir(), "film.mp4")
+	data := writeFile(t, src, 40*chunk.DefaultChunkSize)
+	m := share(t, a, src)
+	waitListed(t, srv, m.FileHash, 1)
+
+	fetchAndInterrupt(t, b, m.FileHash, data, srv.Restart)
+
+	// both come back to the new server, b now sharing too
+	waitListed(t, srv, m.FileHash, 2)
+}
+
+func TestRelayedTransferResumesAfterServerRestart(t *testing.T) {
+	// long enough between attempts for a to reconnect to the new server
+	old := retryDelay
+	retryDelay = time.Second
+	t.Cleanup(func() { retryDelay = old })
+
+	srv := servertest.Start(t)
+	a := newNode(t, srv)
+	b := newNode(t, srv, func(c *config.Config) { c.ForceRelay = true })
+	src := filepath.Join(t.TempDir(), "film.mp4")
+	data := writeFile(t, src, 40*chunk.DefaultChunkSize)
+	m := share(t, a, src)
+	waitListed(t, srv, m.FileHash, 1)
+
+	// the restart cuts the relayed connection, so b looks a up again
+	log := fetchAndInterrupt(t, b, m.FileHash, data, srv.Restart)
+	if log.relayed != 1 {
+		t.Errorf("%d relayed, want 1", log.relayed)
+	}
 }
 
 func TestFetchThroughRelay(t *testing.T) {
