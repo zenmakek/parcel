@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/zenmakek/parcel/client/crypto"
@@ -16,7 +15,12 @@ import (
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-const handshakeTimeout = 10 * time.Second
+const (
+	handshakeTimeout = 10 * time.Second
+	// a peer that sends nothing for this long is treated as gone
+	idleTimeout = 30 * time.Second
+	readPiece   = 64 * 1024
+)
 
 var (
 	// errNotShared means a peer asked for a file this client does not share.
@@ -30,7 +34,6 @@ var (
 type PeerConn struct {
 	session      *crypto.Session
 	reader       *bufio.Reader
-	mu           sync.Mutex // one request at a time
 	FileHash     string
 	RemotePeerID string
 	Relayed      bool // set by whoever made a relayed connection
@@ -145,13 +148,16 @@ func (pc *PeerConn) Receive(max int) (*protocol.Packet, error) {
 
 // RequestChunk asks for one chunk. Replies come back in request order.
 func (pc *PeerConn) RequestChunk(index int) error {
+	pc.session.SetWriteDeadline(time.Now().Add(idleTimeout))
 	return pc.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{ChunkIndex: index})
 }
 
 // ReadChunk reads the reply to the oldest outstanding chunk request, which
-// must be for chunk index and hold exactly size bytes. The bytes are not
-// checked against the manifest here.
+// must be for chunk index and hold exactly size bytes. It fails only if the
+// peer goes quiet for idleTimeout, so a slow link is not cut off. The bytes
+// are not checked against the manifest here.
 func (pc *PeerConn) ReadChunk(index, size int) ([]byte, error) {
+	pc.session.SetReadDeadline(time.Now().Add(idleTimeout))
 	packet, err := pc.Receive(protocol.MaxRequestLine)
 	if err != nil {
 		return nil, err
@@ -172,8 +178,16 @@ func (pc *PeerConn) ReadChunk(index, size int) ([]byte, error) {
 	}
 
 	data := make([]byte, size)
-	if _, err := io.ReadFull(pc.reader, data); err != nil {
-		return nil, fmt.Errorf("failed to read chunk %d: %w", index, err)
+	for got := 0; got < size; {
+		pc.session.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := pc.reader.Read(data[got:min(size, got+readPiece)])
+		got += n
+		if err != nil && got < size {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("failed to read chunk %d: %w", index, err)
+		}
 	}
 	return data, nil
 }

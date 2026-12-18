@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zenmakek/parcel/shared/hash"
 )
@@ -64,6 +66,49 @@ func TestAssembleFileLeavesNothingOnFailure(t *testing.T) {
 				t.Errorf("left %d files behind", len(left))
 			}
 		})
+	}
+}
+
+func TestAssembleFileReadsAheadAndStopsOnFailure(t *testing.T) {
+	data := bytes.Repeat([]byte("parcel"), 100)
+	var chunks []*Chunk
+	m, _ := Split(bytes.NewReader(data), 10, func(c *Chunk) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+
+	var running, most, started atomic.Int32
+	reader := func(fail int) func(int) (*Chunk, error) {
+		return func(i int) (*Chunk, error) {
+			started.Add(1)
+			n := running.Add(1)
+			for old := most.Load(); n > old && !most.CompareAndSwap(old, n); old = most.Load() {
+			}
+			time.Sleep(5 * time.Millisecond)
+			running.Add(-1)
+			if i == fail {
+				return nil, errors.New("missing")
+			}
+			return chunks[i], nil
+		}
+	}
+
+	if err := AssembleFile(m, filepath.Join(t.TempDir(), "out"), reader(-1)); err != nil {
+		t.Fatalf("AssembleFile failed: %v", err)
+	}
+	if n := most.Load(); n < 2 || n > readAhead+1 {
+		t.Errorf("%d reads ran at once, want 2 to %d", n, readAhead+1)
+	}
+
+	started.Store(0)
+	if err := AssembleFile(m, filepath.Join(t.TempDir(), "out"), reader(5)); err == nil {
+		t.Fatal("expected an error")
+	}
+	if n := running.Load(); n != 0 {
+		t.Errorf("%d reads still running after AssembleFile returned", n)
+	}
+	if n := started.Load(); n >= int32(m.ChunkCount) {
+		t.Errorf("read all %d chunks after chunk 5 failed", n)
 	}
 }
 

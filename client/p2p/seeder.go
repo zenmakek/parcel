@@ -134,77 +134,126 @@ func (sd *Seeder) serveConn(conn net.Conn) {
 	logx.Printf("[seeder] peer %s disconnected: %v", hash.Short(pc.RemotePeerID), err)
 }
 
-// servePeer answers requests in the order they arrive, until the peer
-// goes quiet, leaves or breaks the protocol.
+// reply is one answer to a request. Replies are written in request order,
+// each once it is ready.
+type reply struct {
+	ready  chan struct{}
+	packet string
+	header any
+	data   []byte // raw chunk bytes that follow the header
+}
+
+// readAheadBytes is roughly how much chunk data each peer may have loaded
+// but not yet sent.
+const readAheadBytes = 2 * 1024 * 1024
+
+// servePeer answers requests until the peer goes quiet, leaves or breaks
+// the protocol. Chunks for requests already waiting are read from disk at
+// the same time, which hides slow first reads such as virus scans of new
+// files, while replies still go out in request order.
 func (sd *Seeder) servePeer(pc *PeerConn) error {
+	depth := pipelineDepth
+	if m, ok := sd.store.GetManifest(pc.FileHash); ok {
+		depth = max(2, min(pipelineDepth, readAheadBytes/m.ChunkSize))
+	}
+	replies := make(chan *reply, depth)
+	written := make(chan error, 1)
+	go func() { written <- writeReplies(pc, replies) }()
+
+	err := sd.readRequests(pc, replies)
+	close(replies)
+	pc.Close()
+	if werr := <-written; werr != nil && err == nil {
+		err = werr
+	}
+	return err
+}
+
+func (sd *Seeder) readRequests(pc *PeerConn, replies chan<- *reply) error {
 	for {
-		pc.SetDeadline(time.Now().Add(seederIdleTimeout))
+		pc.session.SetReadDeadline(time.Now().Add(seederIdleTimeout))
 		packet, err := pc.Receive(protocol.MaxRequestLine)
 		if err != nil {
 			return err
 		}
 
-		pc.SetDeadline(time.Now().Add(seederSendTimeout))
 		switch packet.Type {
 		case protocol.PacketChunkRequest:
-			err = sd.sendChunk(pc, packet)
+			// queue first, so at most depth+1 chunks are held in memory
+			r := &reply{ready: make(chan struct{}), packet: protocol.PacketChunkResponse}
+			replies <- r
+			go func() {
+				sd.loadChunk(pc.FileHash, packet, r)
+				close(r.ready)
+			}()
 		case protocol.PacketManifestRequest:
-			err = sd.sendManifest(pc)
+			replies <- sd.manifestReply(pc.FileHash)
 		default:
 			return errors.New("unknown request " + packet.Type)
 		}
-		if err != nil {
-			return err
-		}
 	}
 }
 
-func (sd *Seeder) sendChunk(pc *PeerConn, packet *protocol.Packet) error {
-	var req protocol.ChunkRequestPayload
-	if err := protocol.DecodePayload(packet.Payload, &req); err != nil {
-		return refuseChunk(pc, -1, "bad request")
+// writeReplies sends replies in order. After a failed write it closes the
+// connection, which stops the request reader, and drains the rest.
+func writeReplies(pc *PeerConn, replies <-chan *reply) error {
+	var err error
+	for r := range replies {
+		<-r.ready
+		if err != nil {
+			continue
+		}
+		pc.session.SetWriteDeadline(time.Now().Add(seederSendTimeout))
+		err = pc.Send(r.packet, r.header)
+		if err == nil && r.data != nil {
+			_, err = pc.session.Write(r.data)
+		}
+		if err != nil {
+			pc.Close()
+		}
 	}
-
-	m, ok := sd.store.GetManifest(pc.FileHash)
-	if !ok {
-		return refuseChunk(pc, req.ChunkIndex, "file no longer shared")
-	}
-	if req.ChunkIndex < 0 || req.ChunkIndex >= m.ChunkCount {
-		return refuseChunk(pc, req.ChunkIndex, "chunk index out of range")
-	}
-
-	c, err := sd.store.ReadChunk(m.ChunkHashes[req.ChunkIndex], req.ChunkIndex)
-	if err != nil {
-		logx.Printf("[seeder] failed to read chunk %d: %v", req.ChunkIndex, err)
-		return refuseChunk(pc, req.ChunkIndex, "chunk not available")
-	}
-
-	err = pc.Send(protocol.PacketChunkResponse, protocol.ChunkResponsePayload{
-		ChunkIndex: req.ChunkIndex,
-		Size:       len(c.Data),
-	})
-	if err != nil {
-		return err
-	}
-	_, err = pc.session.Write(c.Data)
 	return err
 }
 
-func refuseChunk(pc *PeerConn, index int, message string) error {
-	return pc.Send(protocol.PacketChunkResponse, protocol.ChunkResponsePayload{
-		ChunkIndex: index,
-		Error:      message,
-	})
+// loadChunk fills r with the requested chunk, or with a refusal.
+func (sd *Seeder) loadChunk(fileHash string, packet *protocol.Packet, r *reply) {
+	var req protocol.ChunkRequestPayload
+	if err := protocol.DecodePayload(packet.Payload, &req); err != nil {
+		r.header = protocol.ChunkResponsePayload{ChunkIndex: -1, Error: "bad request"}
+		return
+	}
+	refuse := func(message string) {
+		r.header = protocol.ChunkResponsePayload{ChunkIndex: req.ChunkIndex, Error: message}
+	}
+
+	m, ok := sd.store.GetManifest(fileHash)
+	if !ok {
+		refuse("file no longer shared")
+		return
+	}
+	if req.ChunkIndex < 0 || req.ChunkIndex >= m.ChunkCount {
+		refuse("chunk index out of range")
+		return
+	}
+	c, err := sd.store.ReadChunk(m.ChunkHashes[req.ChunkIndex], req.ChunkIndex)
+	if err != nil {
+		logx.Printf("[seeder] failed to read chunk %d: %v", req.ChunkIndex, err)
+		refuse("chunk not available")
+		return
+	}
+	r.header = protocol.ChunkResponsePayload{ChunkIndex: req.ChunkIndex, Size: len(c.Data)}
+	r.data = c.Data
 }
 
-func (sd *Seeder) sendManifest(pc *PeerConn) error {
-	m, ok := sd.store.GetManifest(pc.FileHash)
+func (sd *Seeder) manifestReply(fileHash string) *reply {
+	r := &reply{ready: make(chan struct{}), packet: protocol.PacketManifestResponse}
+	close(r.ready)
+	m, ok := sd.store.GetManifest(fileHash)
 	if !ok {
-		return pc.Send(protocol.PacketManifestResponse, protocol.ManifestResponsePayload{
-			Error: "file no longer shared",
-		})
+		r.header = protocol.ManifestResponsePayload{Error: "file no longer shared"}
+		return r
 	}
-	return pc.Send(protocol.PacketManifestResponse, protocol.ManifestResponsePayload{
+	r.header = protocol.ManifestResponsePayload{
 		FileHash:    m.FileHash,
 		Filename:    m.Filename,
 		TotalSize:   m.TotalSize,
@@ -212,7 +261,8 @@ func (sd *Seeder) sendManifest(pc *PeerConn) error {
 		ChunkCount:  m.ChunkCount,
 		ChunkHashes: m.ChunkHashes,
 		IsArchive:   m.IsArchive,
-	})
+	}
+	return r
 }
 
 // Stop shuts down the seeder and closes all connections.

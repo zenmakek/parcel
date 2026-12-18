@@ -3,6 +3,7 @@ package p2p
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -167,9 +168,15 @@ func TestOtherProtocolsAreRejectedQuickly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second))
-	conn.Write([]byte("GET / HTTP/1.1\r\nHost: parcel\r\n\r\n"))
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
+	conn.SetDeadline(time.Now().Add(time.Second))
+	// longer than the preamble, so the seeder can judge it at once
+	conn.Write([]byte("GET / HTTP/1.1\r\nHost: parcel.example\r\nAccept: */*\r\n\r\n"))
+	_, err = conn.Read(make([]byte, 1))
+	if err == nil {
 		t.Fatal("seeder answered an HTTP request")
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal("seeder kept the connection open instead of closing it")
 	}
 }
