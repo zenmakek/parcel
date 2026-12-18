@@ -15,10 +15,10 @@ import (
 )
 
 const (
-	k              = 20  // k-bucket size — max peers per bucket
-	alpha          = 3   // concurrency factor for lookups
-	idBits         = 256 // SHA256 node ID length in bits
-	lookupTimeout  = 10 * time.Second
+	k             = 20  // k-bucket size — max peers per bucket
+	alpha         = 3   // concurrency factor for lookups
+	idBits        = 256 // SHA256 node ID length in bits
+	lookupTimeout = 10 * time.Second
 )
 
 // NodeID is a 256-bit identifier derived from a peer's SHA256 hash.
@@ -26,16 +26,16 @@ type NodeID [32]byte
 
 // Node represents a peer in the DHT network.
 type Node struct {
-	ID      NodeID
-	Address string
+	ID       NodeID
+	Address  string
 	LastSeen time.Time
 }
 
 // DHT is a Kademlia distributed hash table.
 type DHT struct {
-	self     *Node
-	table    *RoutingTable
-	mu       sync.RWMutex
+	self      *Node
+	table     *RoutingTable
+	mu        sync.RWMutex
 	announces map[string][]string // file_hash → [peer addresses]
 }
 
@@ -159,7 +159,7 @@ func queryNode(address string, fileHash string) ([]string, error) {
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	req, err := protocol.Encode(protocol.PacketLookup, protocol.LookupPayload{
-		FileHash: fileHash,
+		LookupID: fileHash,
 	})
 	if err != nil {
 		return nil, err

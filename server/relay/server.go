@@ -1,108 +1,102 @@
+// Package relay passes bytes between two clients that cannot reach each
+// other: v1 transfers matched by one-time code, and encrypted peer
+// connections matched by a token the tracker hands out.
 package relay
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strings"
 	"time"
 
+	"github.com/zenmakek/parcel/server/limit"
 	"github.com/zenmakek/parcel/server/otp"
 	"github.com/zenmakek/parcel/server/session"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-func getEnv(key string, fallback string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return fallback
-}
+const (
+	helloTimeout     = 30 * time.Second
+	v1Timeout        = 5 * time.Minute
+	acceptRetryDelay = 500 * time.Millisecond
+	maxWrongCodes    = 10 // per IP per minute
+)
 
 type Server struct {
-	listener net.Listener
-	registry *session.Registry
+	registry   *session.Registry
+	wrongCodes *limit.Failures
+	circuits   *circuits
 }
 
-func New() *Server {
+// New creates a relay that reaches peers through n.
+func New(n Notifier) *Server {
 	return &Server{
-		registry: session.NewRegistry(),
+		registry:   session.NewRegistry(),
+		wrongCodes: limit.NewFailures(maxWrongCodes, time.Minute),
+		circuits:   newCircuits(n),
 	}
 }
 
-func (s *Server) Start() error {
-	host := getEnv("PARCEL_HOST", "0.0.0.0")
-	port := getEnv("PARCEL_PORT", "8080")
-	address := fmt.Sprintf("%s:%s", host, port)
-
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return fmt.Errorf("failed to start relay server: %w", err)
-	}
-	s.listener = listener
-	fmt.Printf("[relay] server started on %s\n", address)
-	s.acceptLoop()
-	return nil
-}
-
-func (s *Server) acceptLoop() {
+// Serve handles connections from ln until it is closed.
+func (s *Server) Serve(ln net.Listener) error {
+	fmt.Printf("[relay] listening on %s\n", ln.Addr())
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
-			fmt.Printf("[relay] error accepting connection: %v\n", err)
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			fmt.Printf("[relay] accept error: %v\n", err)
+			time.Sleep(acceptRetryDelay)
 			continue
 		}
-		fmt.Printf("[relay] new connection from %s\n", conn.RemoteAddr())
 		go s.handleConnection(conn)
 	}
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
-	defer func() {
-		conn.Close()
-		fmt.Printf("[relay] connection closed: %s\n", conn.RemoteAddr())
-	}()
+	defer conn.Close()
 
-	conn.SetDeadline(time.Now().Add(5 * time.Minute))
+	conn.SetDeadline(time.Now().Add(helloTimeout))
 	reader := bufio.NewReader(conn)
 
 	helloRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
-		fmt.Printf("[relay] failed to read hello from %s: %v\n", conn.RemoteAddr(), err)
 		return
 	}
 
 	helloPacket, err := protocol.Decode(strings.TrimSpace(helloRaw))
 	if err != nil {
-		fmt.Printf("[relay] malformed hello from %s: %v\n", conn.RemoteAddr(), err)
 		sendError(conn, "", "malformed hello packet")
 		return
 	}
 
 	if helloPacket.Type != protocol.PacketHello {
-		fmt.Printf("[relay] expected HELLO got %s from %s\n", helloPacket.Type, conn.RemoteAddr())
 		sendError(conn, "", "expected HELLO packet")
 		return
 	}
 
 	var helloPayload protocol.HelloPayload
 	if err := protocol.DecodePayload(helloPacket.Payload, &helloPayload); err != nil {
-		fmt.Printf("[relay] failed to decode hello payload from %s: %v\n", conn.RemoteAddr(), err)
 		sendError(conn, "", "malformed hello payload")
 		return
 	}
 
-	fmt.Printf("[relay] client identified as: %s from %s\n", helloPayload.Role, conn.RemoteAddr())
-
 	switch helloPayload.Role {
 	case "sender":
+		conn.SetDeadline(time.Now().Add(v1Timeout))
 		s.handleSender(conn, reader)
 	case "receiver":
+		conn.SetDeadline(time.Now().Add(v1Timeout))
 		s.handleReceiver(conn, reader)
+	case protocol.RoleDial:
+		s.circuits.dial(conn, reader)
+	case protocol.RoleAccept:
+		s.circuits.accept(conn, reader)
 	default:
-		fmt.Printf("[relay] unknown role: %s from %s\n", helloPayload.Role, conn.RemoteAddr())
 		sendError(conn, "", "unknown role")
 	}
 }
@@ -126,18 +120,16 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 		Message: generatedOTP,
 	})
 	if err != nil {
-		fmt.Printf("[relay] failed to encode OTP ack: %v\n", err)
 		s.registry.Destroy(generatedOTP)
 		return
 	}
 
 	if _, err := fmt.Fprint(conn, ack); err != nil {
-		fmt.Printf("[relay] failed to send OTP ack: %v\n", err)
 		s.registry.Destroy(generatedOTP)
 		return
 	}
 
-	fmt.Printf("[relay] OTP issued: %s\n", generatedOTP)
+	fmt.Printf("[relay] code issued to %s\n", conn.RemoteAddr())
 
 	initRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
@@ -147,14 +139,8 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 	}
 
 	initPacket, err := protocol.Decode(strings.TrimSpace(initRaw))
-	if err != nil {
-		fmt.Printf("[relay] malformed transfer init: %v\n", err)
-		s.registry.Destroy(generatedOTP)
-		return
-	}
-
-	if initPacket.Type != protocol.PacketTransferInit {
-		fmt.Printf("[relay] expected TRANSFER_INIT got %s\n", initPacket.Type)
+	if err != nil || initPacket.Type != protocol.PacketTransferInit {
+		fmt.Printf("[relay] expected TRANSFER_INIT from sender\n")
 		s.registry.Destroy(generatedOTP)
 		return
 	}
@@ -166,33 +152,34 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 		return
 	}
 
-	sess.Filename = initPayload.Filename
-	sess.Size = initPayload.Size
-	sess.IsArchive = initPayload.IsArchive
+	err = s.registry.SetFile(generatedOTP, initPayload.Filename, initPayload.Size, initPayload.IsArchive)
+	if err != nil {
+		s.registry.Destroy(generatedOTP)
+		return
+	}
 
-	fmt.Printf("[relay] transfer init: %s (%d bytes)\n", initPayload.Filename, initPayload.Size)
+	fmt.Printf("[relay] transfer init: %d bytes\n", initPayload.Size)
 
-	for {
-		if sess.Status == session.StatusConnected {
-			break
-		}
-		if time.Now().After(sess.ExpiresAt) {
-			fmt.Printf("[relay] OTP expired waiting for receiver: %s\n", generatedOTP)
-			expired, _ := protocol.Encode(protocol.PacketOTPExpired, protocol.OTPExpiredPayload{
-				OTP: generatedOTP,
-			})
-			fmt.Fprint(conn, expired)
-			s.registry.Destroy(generatedOTP)
-			return
-		}
-		time.Sleep(500 * time.Millisecond)
+	expiry := time.NewTimer(time.Until(sess.ExpiresAt))
+	defer expiry.Stop()
+	select {
+	case <-sess.Joined:
+	case <-sess.Done:
+		return
+	case <-expiry.C:
+		fmt.Printf("[relay] code expired waiting for receiver\n")
+		expired, _ := protocol.Encode(protocol.PacketOTPExpired, protocol.OTPExpiredPayload{
+			OTP: generatedOTP,
+		})
+		fmt.Fprint(conn, expired)
+		s.registry.Destroy(generatedOTP)
+		return
 	}
 
 	ready, err := protocol.Encode(protocol.PacketTransferReady, protocol.TransferReadyPayload{
 		OTP: generatedOTP,
 	})
 	if err != nil {
-		fmt.Printf("[relay] failed to encode transfer ready: %v\n", err)
 		s.registry.Destroy(generatedOTP)
 		return
 	}
@@ -202,9 +189,6 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 		s.registry.Destroy(generatedOTP)
 		return
 	}
-
-	sess.Status = session.StatusTransferring
-	fmt.Printf("[relay] piping %d bytes\n", initPayload.Size)
 
 	conn.SetDeadline(time.Time{})
 
@@ -217,47 +201,51 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 	}
 
 	fmt.Printf("[relay] transfer complete: %d bytes piped\n", written)
-	sess.Status = session.StatusDone
-	close(sess.Done)
 	s.registry.Destroy(generatedOTP)
 }
 
 func (s *Server) handleReceiver(conn net.Conn, reader *bufio.Reader) {
 	joinRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
-		fmt.Printf("[relay] failed to read OTP join: %v\n", err)
 		return
 	}
 
 	joinPacket, err := protocol.Decode(strings.TrimSpace(joinRaw))
 	if err != nil {
-		fmt.Printf("[relay] malformed OTP join: %v\n", err)
 		sendError(conn, "", "malformed OTP join packet")
 		return
 	}
 
 	if joinPacket.Type != protocol.PacketOTPJoin {
-		fmt.Printf("[relay] expected OTP_JOIN got %s\n", joinPacket.Type)
 		sendError(conn, "", "expected OTP_JOIN packet")
 		return
 	}
 
 	var joinPayload protocol.OTPJoinPayload
 	if err := protocol.DecodePayload(joinPacket.Payload, &joinPayload); err != nil {
-		fmt.Printf("[relay] failed to decode OTP join payload: %v\n", err)
 		sendError(conn, "", "malformed OTP join payload")
 		return
 	}
 
-	fmt.Printf("[relay] receiver attempting to join: %s\n", joinPayload.OTP)
+	invalid := func() {
+		packet, _ := protocol.Encode(protocol.PacketOTPInvalid, protocol.OTPInvalidPayload{
+			OTP: joinPayload.OTP,
+		})
+		fmt.Fprint(conn, packet)
+	}
+
+	ip := limit.IP(conn.RemoteAddr())
+	if s.wrongCodes.Blocked(ip) {
+		fmt.Printf("[relay] %s blocked after %d wrong codes\n", ip, maxWrongCodes)
+		invalid()
+		return
+	}
 
 	sess, err := s.registry.JoinReceiver(joinPayload.OTP, conn)
 	if err != nil {
-		fmt.Printf("[relay] join failed: %v\n", err)
-		invalid, _ := protocol.Encode(protocol.PacketOTPInvalid, protocol.OTPInvalidPayload{
-			OTP: joinPayload.OTP,
-		})
-		fmt.Fprint(conn, invalid)
+		s.wrongCodes.Add(ip)
+		fmt.Printf("[relay] join failed from %s: %v\n", ip, err)
+		invalid()
 		return
 	}
 
@@ -268,7 +256,6 @@ func (s *Server) handleReceiver(conn net.Conn, reader *bufio.Reader) {
 		IsArchive: sess.IsArchive,
 	})
 	if err != nil {
-		fmt.Printf("[relay] failed to encode transfer init for receiver: %v\n", err)
 		s.registry.Destroy(joinPayload.OTP)
 		return
 	}
@@ -281,9 +268,8 @@ func (s *Server) handleReceiver(conn net.Conn, reader *bufio.Reader) {
 
 	conn.SetDeadline(time.Time{})
 
-	fmt.Printf("[relay] receiver ready, pipe opening\n")
+	// the sender's goroutine pipes the file; wait until the session ends
 	<-sess.Done
-	fmt.Printf("[relay] receiver goroutine exiting cleanly\n")
 }
 
 func sendError(conn net.Conn, otp string, message string) {

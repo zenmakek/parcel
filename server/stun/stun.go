@@ -2,6 +2,7 @@ package stun
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -9,8 +10,6 @@ import (
 
 	"github.com/zenmakek/parcel/shared/protocol"
 )
-
-const STUNPort = "3478"
 
 // Server listens for STUN requests and responds with
 // the caller's observed public IP and port.
@@ -22,19 +21,19 @@ func New() *Server {
 	return &Server{}
 }
 
-func (s *Server) Start() error {
-	address := fmt.Sprintf("0.0.0.0:%s", STUNPort)
-	ln, err := net.Listen("tcp", address)
-	if err != nil {
-		return fmt.Errorf("failed to start STUN server: %w", err)
-	}
+// Serve handles connections from ln until it is closed.
+func (s *Server) Serve(ln net.Listener) error {
 	s.listener = ln
-	fmt.Printf("[stun] started on %s\n", address)
+	fmt.Printf("[stun] listening on %s\n", ln.Addr())
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			fmt.Printf("[stun] accept error: %v\n", err)
+			time.Sleep(500 * time.Millisecond)
 			continue
 		}
 		go s.handle(conn)

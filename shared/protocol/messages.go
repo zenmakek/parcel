@@ -57,35 +57,6 @@ type OTPInvalidPayload struct {
 	OTP string `json:"otp"`
 }
 
-// AnnouncePayload is sent by a peer to the tracker
-// to declare that it has a file available for download.
-type AnnouncePayload struct {
-	FileHash string `json:"file_hash"`
-	PeerID   string `json:"peer_id"`
-	Address  string `json:"address"`
-	Filename string `json:"filename"`
-	Size     int64  `json:"size"`
-}
-
-// LookupPayload is sent by a peer to the tracker
-// to find which peers have a given file hash.
-type LookupPayload struct {
-	FileHash string `json:"file_hash"`
-}
-
-// PeerInfo describes a single peer that has a file.
-type PeerInfo struct {
-	PeerID  string `json:"peer_id"`
-	Address string `json:"address"`
-}
-
-// PeerListPayload is the tracker's response to a LOOKUP.
-// Contains all known peers that have announced the requested file hash.
-type PeerListPayload struct {
-	FileHash string     `json:"file_hash"`
-	Peers    []PeerInfo `json:"peers"`
-}
-
 // The messages below travel inside an encrypted peer connection, which is
 // already tied to one file, so they do not name it.
 
