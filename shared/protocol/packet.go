@@ -41,10 +41,8 @@ const (
 	PacketChunkResponse    = "CHUNK_RESPONSE"
 )
 
-// STUN and hole punching, not used yet
+// STUN, which the server answers but clients don't use yet
 const (
-	PacketSTUNRequest      = "STUN_REQUEST"
-	PacketSTUNResponse     = "STUN_RESPONSE"
-	PacketHolePunchReady   = "HOLE_PUNCH_READY"
-	PacketHolePunchConnect = "HOLE_PUNCH_CONNECT"
+	PacketSTUNRequest  = "STUN_REQUEST"
+	PacketSTUNResponse = "STUN_RESPONSE"
 )

@@ -11,14 +11,14 @@ import (
 func setEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	for _, key := range []string{
-		"PARCEL_RELAY", "PARCEL_TRACKER", "PARCEL_STUN", "PARCEL_P2P_PORT",
+		"PARCEL_RELAY", "PARCEL_TRACKER", "PARCEL_P2P_PORT",
 		"PARCEL_HOME", "PARCEL_DOWNLOADS", "PARCEL_FORCE_RELAY",
 	} {
 		t.Setenv(key, env[key])
 	}
 }
 
-type addrs struct{ relay, tracker, stun, port string }
+type addrs struct{ relay, tracker, port string }
 
 func TestLoadAddresses(t *testing.T) {
 	tests := []struct {
@@ -29,27 +29,26 @@ func TestLoadAddresses(t *testing.T) {
 		{
 			"defaults",
 			nil,
-			addrs{"139.59.60.82:8080", "139.59.60.82:9090", "139.59.60.82:3478", "9000"},
+			addrs{"139.59.60.82:8080", "139.59.60.82:9090", "9000"},
 		},
 		{
-			"tracker and stun follow the relay host",
+			"tracker follows the relay host",
 			map[string]string{"PARCEL_RELAY": "localhost:8080"},
-			addrs{"localhost:8080", "localhost:9090", "localhost:3478", "9000"},
+			addrs{"localhost:8080", "localhost:9090", "9000"},
 		},
 		{
 			"ipv6 relay",
 			map[string]string{"PARCEL_RELAY": "[::1]:8080"},
-			addrs{"[::1]:8080", "[::1]:9090", "[::1]:3478", "9000"},
+			addrs{"[::1]:8080", "[::1]:9090", "9000"},
 		},
 		{
 			"overrides",
 			map[string]string{
 				"PARCEL_RELAY":    "relay.test:1",
 				"PARCEL_TRACKER":  "tracker.test:2",
-				"PARCEL_STUN":     "stun.test:3",
 				"PARCEL_P2P_PORT": "9001",
 			},
-			addrs{"relay.test:1", "tracker.test:2", "stun.test:3", "9001"},
+			addrs{"relay.test:1", "tracker.test:2", "9001"},
 		},
 	}
 
@@ -60,7 +59,7 @@ func TestLoadAddresses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load failed: %v", err)
 			}
-			if got := (addrs{c.RelayAddr, c.TrackerAddr, c.STUNAddr, c.P2PPort}); got != tt.want {
+			if got := (addrs{c.RelayAddr, c.TrackerAddr, c.P2PPort}); got != tt.want {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})
@@ -103,7 +102,6 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		{"no host", "PARCEL_RELAY", ":8080"},
 		{"port out of range", "PARCEL_RELAY", "localhost:70000"},
 		{"bad tracker", "PARCEL_TRACKER", "localhost"},
-		{"bad stun", "PARCEL_STUN", "localhost:abc"},
 		{"p2p port not a number", "PARCEL_P2P_PORT", "abc"},
 		{"p2p port zero", "PARCEL_P2P_PORT", "0"},
 		{"force relay not yes or no", "PARCEL_FORCE_RELAY", "maybe"},

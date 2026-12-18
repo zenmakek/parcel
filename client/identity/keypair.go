@@ -21,23 +21,6 @@ type KeyPair struct {
 	Public  ed25519.PublicKey
 }
 
-// Load loads an existing keypair or generates a new one.
-func Load() (*KeyPair, error) {
-	dir, err := identityDir()
-	if err != nil {
-		return nil, err
-	}
-
-	privPath := filepath.Join(dir, privateKeyFile)
-	pubPath := filepath.Join(dir, publicKeyFile)
-
-	if _, err := os.Stat(privPath); os.IsNotExist(err) {
-		return generate(privPath, pubPath)
-	}
-
-	return load(privPath, pubPath)
-}
-
 func generate(privPath, pubPath string) (*KeyPair, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -90,18 +73,6 @@ func readKey(path string) ([]byte, error) {
 		return nil, fmt.Errorf("failed to decode PEM block from %s", path)
 	}
 	return block.Bytes, nil
-}
-
-func identityDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %w", err)
-	}
-	dir := filepath.Join(home, ".parcel", "identity")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("failed to create identity directory: %w", err)
-	}
-	return dir, nil
 }
 
 func LoadFrom(dir string) (*Identity, error) {

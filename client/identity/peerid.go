@@ -14,18 +14,6 @@ type Identity struct {
 	PeerID string
 }
 
-// New loads or generates a keypair and derives the PeerID.
-func New() (*Identity, error) {
-	kp, err := Load()
-	if err != nil {
-		return nil, fmt.Errorf("failed to load keypair: %w", err)
-	}
-	return &Identity{
-		KeyPair: kp,
-		PeerID:  derivePeerID(kp.Public),
-	}, nil
-}
-
 // derivePeerID computes PeerID = SHA256(public key), hex encoded.
 func derivePeerID(pub ed25519.PublicKey) string {
 	return hash.HashBytes(pub)

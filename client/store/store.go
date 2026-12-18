@@ -31,17 +31,7 @@ type Store struct {
 	diskMu    sync.RWMutex // Windows cannot open a chunk while it is being renamed
 }
 
-// New creates or opens a Store at the default location.
-func New() (*Store, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get home directory: %w", err)
-	}
-	return NewAt(filepath.Join(home, ".parcel", "store"))
-}
-
-// NewAt creates or opens a Store at a specific path.
-// Used in tests to avoid polluting the real store.
+// NewAt creates or opens a Store at root.
 func NewAt(root string) (*Store, error) {
 	chunksDir := filepath.Join(root, "chunks")
 	if err := os.MkdirAll(chunksDir, 0755); err != nil {

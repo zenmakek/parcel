@@ -12,7 +12,6 @@ import (
 const (
 	defaultRelay   = "139.59.60.82:8080"
 	trackerPort    = "9090"
-	stunPort       = "3478"
 	defaultP2PPort = "9000"
 )
 
@@ -21,15 +20,14 @@ const (
 type Config struct {
 	RelayAddr   string
 	TrackerAddr string
-	STUNAddr    string
 	P2PPort     string
 	Home        string // keys, store and logs
 	Downloads   string // where received files are saved
 	ForceRelay  bool   // never connect to peers directly, to test the relay
 }
 
-// Load reads the PARCEL_* environment variables. The tracker and STUN
-// servers default to the relay's host, since one binary runs all three.
+// Load reads the PARCEL_* environment variables. The tracker defaults to
+// the relay's host, since one server binary runs both.
 func Load() (Config, error) {
 	relay := getEnv("PARCEL_RELAY", defaultRelay)
 	host, err := checkAddr("PARCEL_RELAY", relay)
@@ -39,11 +37,6 @@ func Load() (Config, error) {
 
 	tracker := getEnv("PARCEL_TRACKER", net.JoinHostPort(host, trackerPort))
 	if _, err := checkAddr("PARCEL_TRACKER", tracker); err != nil {
-		return Config{}, err
-	}
-
-	stun := getEnv("PARCEL_STUN", net.JoinHostPort(host, stunPort))
-	if _, err := checkAddr("PARCEL_STUN", stun); err != nil {
 		return Config{}, err
 	}
 
@@ -76,7 +69,6 @@ func Load() (Config, error) {
 	return Config{
 		RelayAddr:   relay,
 		TrackerAddr: tracker,
-		STUNAddr:    stun,
 		P2PPort:     p2pPort,
 		Home:        home,
 		Downloads:   downloads,
