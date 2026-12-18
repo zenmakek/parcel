@@ -6,12 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/shared/chunk"
 	"github.com/zenmakek/parcel/shared/hash"
-	"github.com/zenmakek/parcel/shared/protocol"
 )
 
 const (
@@ -19,25 +17,20 @@ const (
 	chunkRequestTimeout = 30 * time.Second
 )
 
-// errRefused means the peer answered but could not serve the request.
-var errRefused = errors.New("peer refused request")
-
 // Swarm manages connections to multiple peers and
 // downloads chunks from them in parallel.
 type Swarm struct {
 	manifest *chunk.Manifest
 	store    *store.Store
-	id       *identity.Identity
 	peers    []*PeerConn
 	mu       sync.Mutex
 }
 
 // NewSwarm creates a Swarm for downloading a file.
-func NewSwarm(m *chunk.Manifest, s *store.Store, id *identity.Identity) *Swarm {
+func NewSwarm(m *chunk.Manifest, s *store.Store) *Swarm {
 	return &Swarm{
 		manifest: m,
 		store:    s,
-		id:       id,
 	}
 }
 
@@ -134,63 +127,26 @@ func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 
-	err := peer.conn.SetDeadline(time.Now().Add(chunkRequestTimeout))
+	err := peer.SetDeadline(time.Now().Add(chunkRequestTimeout))
 	if err != nil {
 		return nil, fmt.Errorf("failed to set request deadline: %w", err)
 	}
-
-	err = peer.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{
-		FileHash:   sw.manifest.FileHash,
-		ChunkIndex: chunkIndex,
-	})
+	if err := peer.RequestChunk(chunkIndex); err != nil {
+		return nil, err
+	}
+	data, err := peer.ReadChunk(chunkIndex, sw.manifest.ChunkLen(chunkIndex))
 	if err != nil {
-		return nil, fmt.Errorf("failed to send chunk request: %w", err)
+		return nil, err
 	}
 
-	packet, err := peer.Receive()
-	if err != nil {
-		return nil, fmt.Errorf("failed to receive chunk response: %w", err)
+	if err := sw.manifest.VerifyChunk(chunkIndex, data); err != nil {
+		return nil, err
 	}
-
-	if packet.Type == protocol.PacketTransferError {
-		var refusal protocol.TransferErrorPayload
-		if err := protocol.DecodePayload(packet.Payload, &refusal); err != nil {
-			return nil, fmt.Errorf("failed to decode refusal: %w", err)
-		}
-		return nil, fmt.Errorf("%w: %q", errRefused, refusal.Message)
-	}
-
-	if packet.Type != protocol.PacketChunkResponse {
-		return nil, fmt.Errorf("expected CHUNK_RESPONSE got %s", packet.Type)
-	}
-
-	var resp protocol.ChunkResponsePayload
-	if err := protocol.DecodePayload(packet.Payload, &resp); err != nil {
-		return nil, fmt.Errorf("failed to decode chunk response: %w", err)
-	}
-
-	if resp.FileHash != sw.manifest.FileHash || resp.ChunkIndex != chunkIndex {
-		return nil, fmt.Errorf("wrong chunk: expected %d got %d of file %q",
-			chunkIndex, resp.ChunkIndex, hash.Short(resp.FileHash))
-	}
-
-	actual := hash.HashBytes(resp.Data)
-	expected := sw.manifest.ChunkHashes[chunkIndex]
-	if actual != expected {
-		peer.Send(protocol.PacketChunkVerifyFail, protocol.ChunkVerifyFailPayload{
-			FileHash:   sw.manifest.FileHash,
-			ChunkIndex: chunkIndex,
-			Expected:   expected,
-			Got:        actual,
-		})
-		return nil, fmt.Errorf("chunk %d hash mismatch", chunkIndex)
-	}
-
 	return &chunk.Chunk{
 		Index: chunkIndex,
-		Hash:  actual,
-		Data:  resp.Data,
-		Size:  len(resp.Data),
+		Hash:  sw.manifest.ChunkHashes[chunkIndex],
+		Data:  data,
+		Size:  len(data),
 	}, nil
 }
 
@@ -223,25 +179,6 @@ func (sw *Swarm) dropPeer(peer *PeerConn) {
 		}
 	}
 	peer.Close()
-}
-
-// ConnectToPeers dials all peers from a peer list and adds
-// successful connections to the swarm.
-func (sw *Swarm) ConnectToPeers(peers []protocol.PeerInfo) {
-	var wg sync.WaitGroup
-	for _, p := range peers {
-		wg.Add(1)
-		go func(info protocol.PeerInfo) {
-			defer wg.Done()
-			pc, err := Connect(info.Address, sw.id)
-			if err != nil {
-				logx.Printf("[swarm] failed to connect to peer %s: %v", hash.Short(info.PeerID), err)
-				return
-			}
-			sw.AddPeer(pc)
-		}(p)
-	}
-	wg.Wait()
 }
 
 // Close closes all peer connections in the swarm.

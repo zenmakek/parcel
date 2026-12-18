@@ -1,200 +1,187 @@
 package p2p
 
 import (
-	"os"
+	"bytes"
+	"net"
 	"testing"
 	"time"
 
-	"github.com/zenmakek/parcel/client/store"
-	"github.com/zenmakek/parcel/shared/chunk"
-	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-func TestSeederServesChunk(t *testing.T) {
-	seederID := makeIdentity(t)
-	downloaderID := makeIdentity(t)
-
-	dir, _ := os.MkdirTemp("", "parcel-seeder-*")
-	t.Cleanup(func() { os.RemoveAll(dir) })
-
-	s, err := store.NewAt(dir)
-	if err != nil {
-		t.Fatalf("failed to create store: %v", err)
-	}
-
-	data := []byte("seeder test chunk data")
-	c := &chunk.Chunk{
-		Index: 0,
-		Hash:  hash.HashBytes(data),
-		Data:  data,
-		Size:  len(data),
-	}
-
-	if err := s.WriteChunk(c); err != nil {
-		t.Fatalf("failed to write chunk: %v", err)
-	}
-
-	manifest := &chunk.Manifest{
-		FileHash:    hash.HashBytes([]byte("seeder test file")),
-		Filename:    "test.bin",
-		TotalSize:   int64(len(data)),
-		ChunkSize:   chunk.DefaultChunkSize,
-		ChunkCount:  1,
-		ChunkHashes: []string{c.Hash},
-	}
-
-	if err := s.WriteManifest(manifest); err != nil {
-		t.Fatalf("failed to write manifest: %v", err)
-	}
-
-	seeder, err := NewSeeder("19020", s, seederID)
-	if err != nil {
-		t.Fatalf("failed to create seeder: %v", err)
-	}
-	seeder.Start()
-	defer seeder.Stop()
-
-	time.Sleep(30 * time.Millisecond)
-
-	pc, err := Dial("localhost:19020", downloaderID)
-	if err != nil {
-		t.Fatalf("failed to dial seeder: %v", err)
-	}
-	defer pc.Close()
-
-	if err := pc.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{
-		FileHash:   manifest.FileHash,
-		ChunkIndex: 0,
-	}); err != nil {
-		t.Fatalf("failed to send chunk request: %v", err)
-	}
-
-	pkt, err := pc.Receive()
-	if err != nil {
-		t.Fatalf("failed to receive response: %v", err)
-	}
-
-	if pkt.Type != protocol.PacketChunkResponse {
-		t.Fatalf("expected CHUNK_RESPONSE got %s", pkt.Type)
-	}
-
-	var resp protocol.ChunkResponsePayload
-	if err := protocol.DecodePayload(pkt.Payload, &resp); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
-	}
-
-	if string(resp.Data) != string(data) {
-		t.Errorf("data mismatch")
-	}
-
-	t.Logf("seeder served chunk %d (%d bytes) to downloader", resp.ChunkIndex, len(resp.Data))
-}
-
 func TestSeederServesManifest(t *testing.T) {
-	seederID := makeIdentity(t)
-	downloaderID := makeIdentity(t)
+	_, _, m, addr := startSeeder(t, []byte("a file that spans several chunks"))
+	pc := dial(t, addr, m.FileHash)
 
-	dir, _ := os.MkdirTemp("", "parcel-seeder-manifest-*")
-	t.Cleanup(func() { os.RemoveAll(dir) })
-
-	s, _ := store.NewAt(dir)
-
-	manifest := &chunk.Manifest{
-		FileHash:    hash.HashBytes([]byte("manifest test")),
-		Filename:    "movie.mp4",
-		TotalSize:   1024 * 1024,
-		ChunkSize:   chunk.DefaultChunkSize,
-		ChunkCount:  4,
-		ChunkHashes: []string{
-			hash.HashBytes([]byte("a")), hash.HashBytes([]byte("b")),
-			hash.HashBytes([]byte("c")), hash.HashBytes([]byte("d")),
-		},
+	if err := pc.Send(protocol.PacketManifestRequest, protocol.ManifestRequestPayload{}); err != nil {
+		t.Fatal(err)
 	}
-	if err := s.WriteManifest(manifest); err != nil {
-		t.Fatalf("failed to write manifest: %v", err)
-	}
-
-	seeder, err := NewSeeder("19021", s, seederID)
+	packet, err := pc.Receive(protocol.MaxPeerLine)
 	if err != nil {
-		t.Fatalf("failed to create seeder: %v", err)
+		t.Fatalf("no manifest: %v", err)
 	}
-	seeder.Start()
-	defer seeder.Stop()
-
-	time.Sleep(30 * time.Millisecond)
-
-	pc, err := Dial("localhost:19021", downloaderID)
-	if err != nil {
-		t.Fatalf("failed to dial seeder: %v", err)
-	}
-	defer pc.Close()
-
-	pc.Send(protocol.PacketManifestRequest, protocol.ManifestRequestPayload{
-		FileHash: manifest.FileHash,
-	})
-
-	pkt, err := pc.Receive()
-	if err != nil {
-		t.Fatalf("failed to receive manifest: %v", err)
-	}
-
-	if pkt.Type != protocol.PacketManifestResponse {
-		t.Fatalf("expected MANIFEST_RESPONSE got %s", pkt.Type)
-	}
-
 	var resp protocol.ManifestResponsePayload
-	protocol.DecodePayload(pkt.Payload, &resp)
-
-	if resp.Filename != "movie.mp4" {
-		t.Errorf("filename mismatch: %s", resp.Filename)
+	protocol.DecodePayload(packet.Payload, &resp)
+	if resp.FileHash != m.FileHash || resp.ChunkCount != m.ChunkCount || resp.Filename != "test.bin" {
+		t.Errorf("unexpected manifest %+v", resp)
 	}
-	if resp.ChunkCount != 4 {
-		t.Errorf("chunk count mismatch: %d", resp.ChunkCount)
-	}
-
-	t.Logf("seeder served manifest: %s (%d chunks)", resp.Filename, resp.ChunkCount)
 }
 
-func TestSeederActivepeers(t *testing.T) {
-	seederID := makeIdentity(t)
-	downloaderID := makeIdentity(t)
+func TestSeederAnswersPipelinedRequestsInOrder(t *testing.T) {
+	data := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	_, _, m, addr := startSeeder(t, data)
+	pc := dial(t, addr, m.FileHash)
 
-	dir, _ := os.MkdirTemp("", "parcel-seeder-peers-*")
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	order := []int{3, 0, 2, 1}
+	for _, i := range order {
+		if err := pc.RequestChunk(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, i := range order {
+		got, err := pc.ReadChunk(i, m.ChunkLen(i))
+		if err != nil {
+			t.Fatalf("chunk %d: %v", i, err)
+		}
+		if want := data[i*10 : i*10+m.ChunkLen(i)]; !bytes.Equal(got, want) {
+			t.Errorf("chunk %d = %q, want %q", i, got, want)
+		}
+	}
+}
 
-	s, _ := store.NewAt(dir)
+func TestSeederRefusesBadRequests(t *testing.T) {
+	_, _, m, addr := startSeeder(t, []byte("some file contents"))
+	pc := dial(t, addr, m.FileHash)
 
-	seeder, err := NewSeeder("19022", s, seederID)
+	for _, payload := range []any{
+		protocol.ChunkRequestPayload{ChunkIndex: -1},
+		protocol.ChunkRequestPayload{ChunkIndex: 99},
+		"not a request",
+	} {
+		pc.Send(protocol.PacketChunkRequest, payload)
+		packet, err := pc.Receive(protocol.MaxRequestLine)
+		if err != nil {
+			t.Fatalf("%v: no reply: %v", payload, err)
+		}
+		var resp protocol.ChunkResponsePayload
+		protocol.DecodePayload(packet.Payload, &resp)
+		if resp.Error == "" || resp.Size != 0 {
+			t.Errorf("%v: expected a refusal, got %+v", payload, resp)
+		}
+	}
+
+	// the connection is still usable afterwards
+	pc.RequestChunk(0)
+	if _, err := pc.ReadChunk(0, m.ChunkLen(0)); err != nil {
+		t.Fatalf("good request failed after bad ones: %v", err)
+	}
+}
+
+func TestSeederStopsServingRemovedFile(t *testing.T) {
+	_, s, m, addr := startSeeder(t, []byte("some file contents"))
+	pc := dial(t, addr, m.FileHash)
+	s.DeleteChunks(m)
+
+	pc.RequestChunk(0)
+	if _, err := pc.ReadChunk(0, m.ChunkLen(0)); err == nil {
+		t.Fatal("served a chunk of a removed file")
+	}
+}
+
+func TestSeederClosesOnUnknownRequest(t *testing.T) {
+	_, _, m, addr := startSeeder(t, []byte("data"))
+	pc := dial(t, addr, m.FileHash)
+	pc.Send("BITFIELD", map[string]int{})
+	if _, err := pc.Receive(protocol.MaxRequestLine); err == nil {
+		t.Fatal("expected the seeder to hang up")
+	}
+}
+
+func TestSeederServesRelayedConnections(t *testing.T) {
+	sd, _, m, _ := startSeeder(t, []byte("relayed data"))
+	a, b := net.Pipe()
+	sd.Serve(b)
+
+	pc, err := Open(a, makeIdentity(t), m.FileHash, sd.id.PeerID)
 	if err != nil {
-		t.Fatalf("failed to create seeder: %v", err)
+		t.Fatalf("Open failed: %v", err)
 	}
-	seeder.Start()
-	defer seeder.Stop()
-
-	time.Sleep(30 * time.Millisecond)
-
-	if seeder.ActivePeers() != 0 {
-		t.Errorf("expected 0 active peers got %d", seeder.ActivePeers())
+	defer pc.Close()
+	pc.SetDeadline(time.Now().Add(5 * time.Second))
+	pc.RequestChunk(0)
+	if got, err := pc.ReadChunk(0, m.ChunkLen(0)); err != nil || string(got) != "relayed da" {
+		t.Fatalf("got %q, %v", got, err)
 	}
+}
 
-	pc, err := Dial("localhost:19022", downloaderID)
+func TestSilentClientDoesNotBlockOthers(t *testing.T) {
+	_, _, m, addr := startSeeder(t, []byte("data"))
+
+	silent, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("failed to dial: %v", err)
+		t.Fatalf("dial failed: %v", err)
 	}
-
-	time.Sleep(30 * time.Millisecond)
-
-	if seeder.ActivePeers() != 1 {
-		t.Errorf("expected 1 active peer got %d", seeder.ActivePeers())
-	}
-
-	pc.Close()
+	defer silent.Close()
 	time.Sleep(50 * time.Millisecond)
 
-	if seeder.ActivePeers() != 0 {
-		t.Errorf("expected 0 peers after disconnect got %d", seeder.ActivePeers())
+	start := time.Now()
+	dial(t, addr, m.FileHash)
+	if took := time.Since(start); took > handshakeTimeout/2 {
+		t.Errorf("second client waited %s", took)
 	}
+}
 
-	t.Log("active peer tracking works correctly")
+func TestSeederConnectionLimit(t *testing.T) {
+	sd, _, _, _ := startSeeder(t, []byte("data"))
+	for i := 0; i < maxSeederConns; i++ {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		if !sd.track(a) {
+			t.Fatalf("connection %d was refused", i)
+		}
+	}
+	extra, other := net.Pipe()
+	defer extra.Close()
+	defer other.Close()
+	if sd.track(extra) {
+		t.Error("expected the connection over the limit to be refused")
+	}
+}
+
+func TestSeederCountsPeersAndStops(t *testing.T) {
+	sd, _, m, addr := startSeeder(t, []byte("data"))
+	id := makeIdentity(t)
+
+	first, err := Dial(addr, id, m.FileHash, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Dial(addr, id, m.FileHash, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	waitForPeers(t, sd, 2)
+	first.Close()
+	waitForPeers(t, sd, 1)
+
+	sd.Stop()
+	sd.Stop() // must not panic
+	second.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := second.Receive(protocol.MaxRequestLine); err == nil {
+		t.Error("Stop should close every connection")
+	}
+}
+
+func waitForPeers(t *testing.T, sd *Seeder, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for sd.ActivePeers() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected %d active peers, got %d", want, sd.ActivePeers())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

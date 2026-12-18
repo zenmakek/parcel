@@ -168,6 +168,13 @@ func (s *Store) GetManifest(fileHash string) (*chunk.Manifest, bool) {
 	return s.index.GetManifest(fileHash)
 }
 
+// FindComplete returns the manifest of a complete file by its lookup ID.
+func (s *Store) FindComplete(lookupID string) (*chunk.Manifest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.index.FindComplete(lookupID)
+}
+
 // MarkComplete records that every chunk of a file is on disk.
 func (s *Store) MarkComplete(fileHash string) error {
 	m, ok := s.GetManifest(fileHash)

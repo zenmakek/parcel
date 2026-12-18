@@ -86,14 +86,14 @@ type PeerListPayload struct {
 	Peers    []PeerInfo `json:"peers"`
 }
 
-// ManifestRequestPayload is sent by a receiver to a seeder
-// to request the manifest for a given file hash.
-type ManifestRequestPayload struct {
-	FileHash string `json:"file_hash"`
-}
+// The messages below travel inside an encrypted peer connection, which is
+// already tied to one file, so they do not name it.
 
-// ManifestResponsePayload is the seeder's response.
-// Contains everything the receiver needs to know to fetch all chunks.
+// ManifestRequestPayload asks a seeder for the file's manifest.
+type ManifestRequestPayload struct{}
+
+// ManifestResponsePayload carries the manifest, or Error if the seeder
+// cannot serve the file.
 type ManifestResponsePayload struct {
 	FileHash    string   `json:"file_hash"`
 	Filename    string   `json:"filename"`
@@ -102,47 +102,22 @@ type ManifestResponsePayload struct {
 	ChunkCount  int      `json:"chunk_count"`
 	ChunkHashes []string `json:"chunk_hashes"`
 	IsArchive   bool     `json:"is_archive"`
+	Error       string   `json:"error,omitempty"`
 }
 
-// ChunkRequestPayload is sent by a receiver to a seeder
-// to request a specific chunk by file hash and chunk index.
+// ChunkRequestPayload asks for one chunk. A downloader may send several
+// before reading the replies, which come back in the same order.
 type ChunkRequestPayload struct {
-	FileHash   string `json:"file_hash"`
-	ChunkIndex int    `json:"chunk_index"`
+	ChunkIndex int `json:"chunk_index"`
 }
 
-// ChunkResponsePayload carries the actual chunk data.
-// The receiver verifies Data against Hash before storing.
+// ChunkResponsePayload is followed by Size raw bytes of chunk data, or
+// by nothing if Error is set. The downloader checks the data against
+// its manifest.
 type ChunkResponsePayload struct {
-	FileHash   string `json:"file_hash"`
 	ChunkIndex int    `json:"chunk_index"`
-	Hash       string `json:"hash"`
-	Data       []byte `json:"data"`
-}
-
-// ChunkVerifyFailPayload is sent by the receiver when a chunk
-// fails hash verification — asking the seeder to resend it.
-type ChunkVerifyFailPayload struct {
-	FileHash   string `json:"file_hash"`
-	ChunkIndex int    `json:"chunk_index"`
-	Expected   string `json:"expected"`
-	Got        string `json:"got"`
-}
-
-// HavePayload is sent by a peer to announce it has received
-// a specific chunk — used in multi-peer swarms so peers
-// can update their view of who has what.
-type HavePayload struct {
-	FileHash   string `json:"file_hash"`
-	ChunkIndex int    `json:"chunk_index"`
-}
-
-// BitfieldPayload is sent at connection start to declare
-// which chunks a peer already has. More efficient than
-// sending individual HAVE packets for each chunk.
-type BitfieldPayload struct {
-	FileHash string `json:"file_hash"`
-	Bitfield []bool `json:"bitfield"`
+	Size       int    `json:"size"`
+	Error      string `json:"error,omitempty"`
 }
 
 func Encode(packetType string, payload any) (string, error) {

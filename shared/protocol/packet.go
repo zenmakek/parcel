@@ -19,9 +19,6 @@ const (
 	PacketManifestResponse = "MANIFEST_RESPONSE"
 	PacketChunkRequest     = "CHUNK_REQUEST"
 	PacketChunkResponse    = "CHUNK_RESPONSE"
-	PacketChunkVerifyFail  = "CHUNK_VERIFY_FAIL"
-	PacketHave             = "HAVE"
-	PacketBitfield         = "BITFIELD"
 
 	PacketSTUNRequest      = "STUN_REQUEST"
 	PacketSTUNResponse     = "STUN_RESPONSE"

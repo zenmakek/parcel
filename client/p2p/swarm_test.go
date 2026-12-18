@@ -1,163 +1,123 @@
 package p2p
 
 import (
-	"fmt"
-	"net"
+	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/shared/chunk"
 	"github.com/zenmakek/parcel/shared/hash"
-	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-// mockSeeder listens on a port and serves chunks from a manifest.
-func mockSeeder(t *testing.T, port string, chunks []*chunk.Chunk, manifest *chunk.Manifest, id *identity.Identity) {
+func assemble(t *testing.T, s *store.Store, m *chunk.Manifest) []byte {
 	t.Helper()
-	ln, err := net.Listen("tcp", ":"+port)
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	err := chunk.AssembleFile(m, dest, func(i int) (*chunk.Chunk, error) {
+		return s.ReadChunk(m.ChunkHashes[i], i)
+	})
 	if err != nil {
-		t.Fatalf("mock seeder failed to listen: %v", err)
+		t.Fatalf("AssembleFile failed: %v", err)
 	}
-	t.Cleanup(func() { ln.Close() })
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				pc, err := handshake(c, id)
-				if err != nil {
-					c.Close()
-					return
-				}
-				for {
-					pkt, err := pc.Receive()
-					if err != nil {
-						return
-					}
-					if pkt.Type != protocol.PacketChunkRequest {
-						continue
-					}
-					var req protocol.ChunkRequestPayload
-					protocol.DecodePayload(pkt.Payload, &req)
-
-					if req.ChunkIndex >= len(chunks) {
-						continue
-					}
-					c := chunks[req.ChunkIndex]
-					pc.Send(protocol.PacketChunkResponse, protocol.ChunkResponsePayload{
-						FileHash:   manifest.FileHash,
-						ChunkIndex: c.Index,
-						Hash:       c.Hash,
-						Data:       c.Data,
-					})
-				}
-			}(conn)
-		}
-	}()
-	time.Sleep(30 * time.Millisecond)
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestSwarmDownload(t *testing.T) {
-	seederID := makeIdentity(t)
-	downloaderID := makeIdentity(t)
+	data := bytes.Repeat([]byte("0123456789abc"), 20)
+	_, _, m, addr := startSeeder(t, data)
 
-	// build test chunks
-	chunkData := [][]byte{
-		[]byte("chunk zero data for swarm test"),
-		[]byte("chunk one data for swarm test"),
-		[]byte("chunk two data for swarm test"),
-	}
-
-	chunks := make([]*chunk.Chunk, len(chunkData))
-	hashes := make([]string, len(chunkData))
-	for i, d := range chunkData {
-		h := hash.HashBytes(d)
-		chunks[i] = &chunk.Chunk{Index: i, Hash: h, Data: d, Size: len(d)}
-		hashes[i] = h
-	}
-
-	fileHash := hash.HashBytes([]byte("combined"))
-	manifest := &chunk.Manifest{
-		FileHash:    fileHash,
-		Filename:    "test.bin",
-		TotalSize:   int64(len(chunkData[0]) + len(chunkData[1]) + len(chunkData[2])),
-		ChunkSize:   len(chunkData[0]),
-		ChunkCount:  3,
-		ChunkHashes: hashes,
-	}
-
-	mockSeeder(t, "19010", chunks, manifest, seederID)
-
-	dir, _ := os.MkdirTemp("", "parcel-swarm-*")
-	t.Cleanup(func() { os.RemoveAll(dir) })
-
-	s, err := store.NewAt(dir)
-	if err != nil {
-		t.Fatalf("failed to create store: %v", err)
-	}
-
-	swarm := NewSwarm(manifest, s, downloaderID)
-
-	pc, err := Dial("localhost:19010", downloaderID)
-	if err != nil {
-		t.Fatalf("failed to dial seeder: %v", err)
-	}
-	swarm.AddPeer(pc)
-
-	if err := swarm.Download(); err != nil {
+	s := newStore(t)
+	sw := NewSwarm(m, s)
+	defer sw.Close()
+	sw.AddPeer(dial(t, addr, m.FileHash))
+	if err := sw.Download(); err != nil {
 		t.Fatalf("Download failed: %v", err)
 	}
-
-	have := s.HaveChunks(manifest)
-	if len(have) != 3 {
-		t.Errorf("expected 3 chunks have %d", len(have))
+	if got := assemble(t, s, m); !bytes.Equal(got, data) {
+		t.Error("downloaded file differs")
 	}
-
-	for i, c := range chunks {
-		stored, err := s.ReadChunk(c.Hash, i)
-		if err != nil {
-			t.Errorf("chunk %d not found in store: %v", i, err)
-			continue
-		}
-		if string(stored.Data) != string(c.Data) {
-			t.Errorf("chunk %d data mismatch", i)
-		}
-	}
-
-	t.Logf("swarm downloaded %d chunks successfully", len(have))
 }
 
-func TestSwarmProgress(t *testing.T) {
-	id := makeIdentity(t)
-	dir, _ := os.MkdirTemp("", "parcel-progress-*")
-	t.Cleanup(func() { os.RemoveAll(dir) })
+func TestSwarmSkipsPeerWithMissingChunks(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abc"), 20)
+	_, _, m, fullAddr := startSeeder(t, data)
 
-	s, _ := store.NewAt(dir)
-
-	manifest := &chunk.Manifest{
-		FileHash:    hash.HashBytes([]byte("progress test")),
-		ChunkCount:  5,
-		ChunkHashes: make([]string, 5),
+	// the second peer still lists the file but its chunks were deleted
+	dir := t.TempDir()
+	partial, err := store.NewAt(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := range manifest.ChunkHashes {
-		manifest.ChunkHashes[i] = hash.HashBytes([]byte(fmt.Sprintf("chunk%d", i)))
+	share(t, partial, data, 10)
+	for _, h := range m.ChunkHashes {
+		os.Remove(filepath.Join(dir, "chunks", h+".chunk"))
+	}
+	_, partialAddr := seederFor(t, partial)
+
+	s := newStore(t)
+	sw := NewSwarm(m, s)
+	defer sw.Close()
+	sw.AddPeer(dial(t, partialAddr, m.FileHash))
+	sw.AddPeer(dial(t, fullAddr, m.FileHash))
+
+	start := time.Now()
+	if err := sw.Download(); err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("download waited for a timeout: %s", took)
+	}
+	assemble(t, s, m)
+}
+
+func TestSwarmRejectsBadData(t *testing.T) {
+	data := []byte("the real contents of this file")
+	_, _, m, goodAddr := startSeeder(t, data)
+
+	// a seeder whose manifest for the same file points at other bytes
+	liar := newStore(t)
+	fake := share(t, liar, bytes.Repeat([]byte("x"), len(data)), 10)
+	lie := *m
+	lie.ChunkHashes = fake.ChunkHashes
+	liar.WriteManifest(&lie)
+	liar.MarkComplete(lie.FileHash)
+	_, liarAddr := seederFor(t, liar)
+
+	s := newStore(t)
+	sw := NewSwarm(m, s)
+	defer sw.Close()
+	sw.AddPeer(dial(t, liarAddr, m.FileHash))
+	if err := sw.Download(); err == nil {
+		t.Fatal("expected failure with only a lying peer")
+	}
+	if len(s.HaveChunks(m)) != 0 {
+		t.Error("bad chunks were stored")
 	}
 
-	swarm := NewSwarm(manifest, s, id)
-	got, total := swarm.Progress()
-
-	if total != 5 {
-		t.Errorf("expected total 5 got %d", total)
+	sw.AddPeer(dial(t, goodAddr, m.FileHash))
+	if err := sw.Download(); err != nil {
+		t.Fatalf("Download failed despite a good peer: %v", err)
 	}
-	if got != 0 {
-		t.Errorf("expected 0 chunks initially got %d", got)
+	if got := assemble(t, s, m); !bytes.Equal(got, data) {
+		t.Error("downloaded file differs")
 	}
+}
 
-	t.Logf("progress: %d/%d", got, total)
+func TestSwarmRejectsInvalidManifest(t *testing.T) {
+	m := &chunk.Manifest{
+		FileHash:    hash.HashBytes([]byte("x")),
+		TotalSize:   10,
+		ChunkSize:   10,
+		ChunkCount:  1,
+		ChunkHashes: []string{"../../evil"},
+	}
+	if err := NewSwarm(m, newStore(t)).Download(); err == nil {
+		t.Fatal("expected an error")
+	}
 }

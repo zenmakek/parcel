@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/zenmakek/parcel/shared/chunk"
+	"github.com/zenmakek/parcel/shared/protocol"
 )
 
 // indexEntry stores a manifest and its completion status.
@@ -19,11 +20,13 @@ type indexEntry struct {
 // Persisted to disk as JSON at ~/.parcel/store/index.json.
 type Index struct {
 	Entries map[string]*indexEntry `json:"entries"`
+	lookups map[string]string      // lookup ID → file hash, rebuilt on load
 }
 
 func newIndex() *Index {
 	return &Index{
 		Entries: make(map[string]*indexEntry),
+		lookups: make(map[string]string),
 	}
 }
 
@@ -43,6 +46,14 @@ func loadOrCreateIndex(path string) (*Index, error) {
 
 	if idx.Entries == nil {
 		idx.Entries = make(map[string]*indexEntry)
+	}
+	idx.lookups = make(map[string]string)
+	for fileHash, entry := range idx.Entries {
+		if entry == nil || entry.Manifest == nil || entry.Manifest.Validate() != nil {
+			delete(idx.Entries, fileHash) // damaged by hand or by an old version
+			continue
+		}
+		idx.lookups[protocol.LookupID(fileHash)] = fileHash
 	}
 
 	return &idx, nil
@@ -77,6 +88,7 @@ func (idx *Index) AddManifest(m *chunk.Manifest) {
 		Manifest: m,
 		Complete: ok && old.Complete,
 	}
+	idx.lookups[protocol.LookupID(m.FileHash)] = m.FileHash
 }
 
 // MarkComplete marks a file as fully downloaded and verified.
@@ -98,6 +110,16 @@ func (idx *Index) GetManifest(fileHash string) (*chunk.Manifest, bool) {
 // RemoveManifest deletes a manifest entry from the index.
 func (idx *Index) RemoveManifest(fileHash string) {
 	delete(idx.Entries, fileHash)
+	delete(idx.lookups, protocol.LookupID(fileHash))
+}
+
+// FindComplete returns the complete file whose lookup ID is lookupID.
+func (idx *Index) FindComplete(lookupID string) (*chunk.Manifest, bool) {
+	entry, ok := idx.Entries[idx.lookups[lookupID]]
+	if !ok || !entry.Complete {
+		return nil, false
+	}
+	return entry.Manifest, true
 }
 
 // ChunksReferencedByOthers returns a set of chunk hashes

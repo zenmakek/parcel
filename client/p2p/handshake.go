@@ -2,160 +2,188 @@ package p2p
 
 import (
 	"bufio"
-	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/zenmakek/parcel/client/crypto"
 	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-const (
-	handshakeTimeout = 10 * time.Second
-	maxHandshakeLine = 4 * 1024
+const handshakeTimeout = 10 * time.Second
+
+var (
+	// errNotShared means a peer asked for a file this client does not share.
+	errNotShared = errors.New("file not shared here")
+	// errRefused means the peer answered but could not serve the request.
+	errRefused = errors.New("peer refused request")
 )
 
-// PeerConn represents an authenticated connection to a remote peer.
+// PeerConn is an encrypted connection to an authenticated peer, tied to
+// one file.
 type PeerConn struct {
-	conn            net.Conn
-	reader          *bufio.Reader
-	mu              sync.Mutex
-	maxLine         int // largest packet accepted from the peer
-	RemotePeerID    string
-	RemotePublicKey ed25519.PublicKey
-	LocalIdentity   *identity.Identity
+	session      *crypto.Session
+	reader       *bufio.Reader
+	mu           sync.Mutex // one request at a time
+	FileHash     string
+	RemotePeerID string
+	Relayed      bool // set by whoever made a relayed connection
 }
 
-// handshake performs mutual identity exchange over a connection.
-// Both peers send their PeerID and public key, verify each other,
-// then sign a challenge to prove key ownership.
-// The whole exchange must finish within handshakeTimeout.
-func handshake(conn net.Conn, id *identity.Identity) (*PeerConn, error) {
-	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
-		return nil, fmt.Errorf("failed to set handshake deadline: %w", err)
-	}
-	reader := bufio.NewReader(conn)
-
-	// send our hello with public key
-	hello, err := protocol.Encode(protocol.PacketHello, protocol.HelloPayload{
-		Version: "2.0.0",
-		Role:    id.PublicKeyHex(),
-	})
+// Open starts the downloader's side of a peer connection over conn, which
+// may be direct or relayed. If wantPeer is not empty the peer must have
+// that PeerID. conn is closed if anything fails.
+func Open(conn net.Conn, id *identity.Identity, fileHash, wantPeer string) (*PeerConn, error) {
+	pc, err := open(conn, id, fileHash, wantPeer)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode hello: %w", err)
+		conn.Close()
+		return nil, err
 	}
-	if _, err := fmt.Fprint(conn, hello); err != nil {
-		return nil, fmt.Errorf("failed to send hello: %w", err)
-	}
+	return pc, nil
+}
 
-	// read remote hello
-	line, err := protocol.ReadLine(reader, maxHandshakeLine)
+func open(conn net.Conn, id *identity.Identity, fileHash, wantPeer string) (*PeerConn, error) {
+	key, err := fileKey(fileHash)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read remote hello: %w", err)
+		return nil, err
 	}
-
-	packet, err := protocol.Decode(strings.TrimSpace(line))
+	preamble, err := protocol.Preamble(protocol.LookupID(fileHash))
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode remote hello: %w", err)
+		return nil, err
 	}
 
-	if packet.Type != protocol.PacketHello {
-		return nil, fmt.Errorf("expected HELLO got %s", packet.Type)
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	if _, err := conn.Write(preamble); err != nil {
+		return nil, fmt.Errorf("failed to open connection: %w", err)
 	}
-
-	var remoteHello protocol.HelloPayload
-	if err := protocol.DecodePayload(packet.Payload, &remoteHello); err != nil {
-		return nil, fmt.Errorf("failed to decode remote hello payload: %w", err)
-	}
-
-	remotePub, err := identity.PublicKeyFromHex(remoteHello.Role)
+	session, err := crypto.Handshake(conn, id.Private, key, preamble, true)
 	if err != nil {
-		return nil, fmt.Errorf("invalid remote public key: %w", err)
+		return nil, fmt.Errorf("handshake failed (the peer may not share this file): %w", err)
 	}
 
-	remotePeerID := derivePeerID(remotePub)
-	// sign our PeerID as proof of key ownership
-	sig := id.Sign([]byte(id.PeerID))
-	sigPacket, err := protocol.Encode(protocol.PacketAck, protocol.AckPayload{
-		Message: fmt.Sprintf("%x", sig),
-	})
+	pc := newPeerConn(session, fileHash)
+	if wantPeer != "" && pc.RemotePeerID != wantPeer {
+		return nil, fmt.Errorf("peer is %s, expected %s", hash.Short(pc.RemotePeerID), hash.Short(wantPeer))
+	}
+	conn.SetDeadline(time.Time{})
+	return pc, nil
+}
+
+// accept runs the seeder's side. It reads the opening bytes and finds the
+// file they name before any cryptography runs, then uses that file's hash
+// as the handshake key. The caller closes conn on error.
+func accept(conn net.Conn, id *identity.Identity, find func(lookupID string) (string, bool)) (*PeerConn, error) {
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	preamble := make([]byte, protocol.PreambleSize)
+	if _, err := io.ReadFull(conn, preamble); err != nil {
+		return nil, fmt.Errorf("failed to read connection opening: %w", err)
+	}
+	lookupID, err := protocol.ParsePreamble(preamble)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode signature: %w", err)
+		return nil, err
 	}
-	if _, err := fmt.Fprint(conn, sigPacket); err != nil {
-		return nil, fmt.Errorf("failed to send signature: %w", err)
+	fileHash, ok := find(lookupID)
+	if !ok {
+		return nil, errNotShared
 	}
-
-	// read remote signature
-	sigLine, err := protocol.ReadLine(reader, maxHandshakeLine)
+	key, err := fileKey(fileHash)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read remote signature: %w", err)
+		return nil, err
 	}
 
-	sigPkt, err := protocol.Decode(strings.TrimSpace(sigLine))
+	session, err := crypto.Handshake(conn, id.Private, key, preamble, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode remote signature: %w", err)
+		return nil, fmt.Errorf("handshake failed: %w", err)
 	}
+	conn.SetDeadline(time.Time{})
+	return newPeerConn(session, fileHash), nil
+}
 
-	var sigPayload protocol.AckPayload
-	if err := protocol.DecodePayload(sigPkt.Payload, &sigPayload); err != nil {
-		return nil, fmt.Errorf("failed to decode signature payload: %w", err)
-	}
-
-	remoteSig, err := hex.DecodeString(sigPayload.Message)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode remote signature: %w", err)
-	}
-
-	if !identity.Verify(remotePub, []byte(remotePeerID), remoteSig) {
-		return nil, fmt.Errorf("remote peer failed signature verification")
-	}
-
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, fmt.Errorf("failed to clear handshake deadline: %w", err)
-	}
-
+func newPeerConn(s *crypto.Session, fileHash string) *PeerConn {
 	return &PeerConn{
-		conn:            conn,
-		reader:          reader,
-		maxLine:         protocol.MaxPeerLine,
-		RemotePeerID:    remotePeerID,
-		RemotePublicKey: remotePub,
-		LocalIdentity:   id,
-	}, nil
+		session:      s,
+		reader:       bufio.NewReaderSize(s, 64*1024),
+		FileHash:     fileHash,
+		RemotePeerID: hash.HashBytes(s.PeerKey),
+	}
 }
 
-// Send encodes and sends a packet to the remote peer.
+// fileKey decodes a file hash into the 32-byte key both peers must know.
+func fileKey(fileHash string) ([]byte, error) {
+	if err := hash.Validate(fileHash); err != nil {
+		return nil, err
+	}
+	return hex.DecodeString(fileHash)
+}
+
+// Send encodes and sends one packet.
 func (pc *PeerConn) Send(packetType string, payload any) error {
 	encoded, err := protocol.Encode(packetType, payload)
 	if err != nil {
 		return fmt.Errorf("failed to encode packet: %w", err)
 	}
-	if _, err := fmt.Fprint(pc.conn, encoded); err != nil {
+	if _, err := pc.session.Write([]byte(encoded)); err != nil {
 		return fmt.Errorf("failed to send packet: %w", err)
 	}
 	return nil
 }
 
-// Receive reads and decodes the next packet from the remote peer.
-func (pc *PeerConn) Receive() (*protocol.Packet, error) {
-	line, err := protocol.ReadLine(pc.reader, pc.maxLine)
+// Receive reads the next packet, which may be at most max bytes long.
+func (pc *PeerConn) Receive(max int) (*protocol.Packet, error) {
+	line, err := protocol.ReadLine(pc.reader, max)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read packet: %w", err)
 	}
-	return protocol.Decode(strings.TrimSpace(line))
+	return protocol.Decode(line)
 }
 
-// Close closes the underlying connection.
+// RequestChunk asks for one chunk. Replies come back in request order.
+func (pc *PeerConn) RequestChunk(index int) error {
+	return pc.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{ChunkIndex: index})
+}
+
+// ReadChunk reads the reply to the oldest outstanding chunk request, which
+// must be for chunk index and hold exactly size bytes. The bytes are not
+// checked against the manifest here.
+func (pc *PeerConn) ReadChunk(index, size int) ([]byte, error) {
+	packet, err := pc.Receive(protocol.MaxRequestLine)
+	if err != nil {
+		return nil, err
+	}
+	if packet.Type != protocol.PacketChunkResponse {
+		return nil, fmt.Errorf("expected CHUNK_RESPONSE got %q", packet.Type)
+	}
+	var header protocol.ChunkResponsePayload
+	if err := protocol.DecodePayload(packet.Payload, &header); err != nil {
+		return nil, err
+	}
+	if header.Error != "" {
+		return nil, fmt.Errorf("%w: %s", errRefused, header.Error)
+	}
+	if header.ChunkIndex != index || header.Size != size {
+		return nil, fmt.Errorf("expected chunk %d of %d bytes, got chunk %d of %d bytes",
+			index, size, header.ChunkIndex, header.Size)
+	}
+
+	data := make([]byte, size)
+	if _, err := io.ReadFull(pc.reader, data); err != nil {
+		return nil, fmt.Errorf("failed to read chunk %d: %w", index, err)
+	}
+	return data, nil
+}
+
+// SetDeadline sets the read and write deadline of the connection.
+func (pc *PeerConn) SetDeadline(t time.Time) error {
+	return pc.session.SetDeadline(t)
+}
+
+// Close closes the connection.
 func (pc *PeerConn) Close() {
-	pc.conn.Close()
-}
-
-func derivePeerID(pub ed25519.PublicKey) string {
-	return hash.HashBytes(pub)
+	pc.session.Close()
 }

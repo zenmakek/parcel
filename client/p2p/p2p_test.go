@@ -1,122 +1,175 @@
 package p2p
 
 import (
-	"os"
+	"bytes"
+	"crypto/sha256"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/zenmakek/parcel/client/crypto"
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/store"
+	"github.com/zenmakek/parcel/shared/chunk"
+	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
 func makeIdentity(t *testing.T) *identity.Identity {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "parcel-p2p-identity-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-
-	kp, err := identity.LoadFrom(dir)
+	id, err := identity.LoadFrom(t.TempDir())
 	if err != nil {
 		t.Fatalf("failed to load identity: %v", err)
 	}
-	return kp
+	return id
 }
 
-func TestDirectConnectionAndHandshake(t *testing.T) {
-	idA := makeIdentity(t)
-	idB := makeIdentity(t)
-
-	ln, err := NewListener("19001", idA)
+func newStore(t *testing.T) *store.Store {
+	t.Helper()
+	s, err := store.NewAt(t.TempDir())
 	if err != nil {
-		t.Fatalf("failed to create listener: %v", err)
+		t.Fatalf("failed to create store: %v", err)
 	}
-	defer ln.Close()
+	return s
+}
 
-	errCh := make(chan error, 1)
-	connCh := make(chan *PeerConn, 1)
+// share stores data in chunks of chunkSize and marks it complete.
+func share(t *testing.T, s *store.Store, data []byte, chunkSize int) *chunk.Manifest {
+	t.Helper()
+	m, err := chunk.Split(bytes.NewReader(data), chunkSize, s.WriteChunk)
+	if err != nil {
+		t.Fatalf("Split failed: %v", err)
+	}
+	m.Filename = "test.bin"
+	if err := s.WriteManifest(m); err != nil {
+		t.Fatalf("WriteManifest failed: %v", err)
+	}
+	if err := s.MarkComplete(m.FileHash); err != nil {
+		t.Fatalf("MarkComplete failed: %v", err)
+	}
+	return m
+}
 
-	go func() {
-		pc, err := ln.Accept()
-		if err != nil {
-			errCh <- err
-			return
-		}
-		connCh <- pc
-	}()
+// startSeeder shares data in 10-byte chunks and returns the seeder, its
+// store, the file's manifest and the address to dial.
+func startSeeder(t *testing.T, data []byte) (*Seeder, *store.Store, *chunk.Manifest, string) {
+	t.Helper()
+	s := newStore(t)
+	m := share(t, s, data, 10)
+	sd, addr := seederFor(t, s)
+	return sd, s, m, addr
+}
 
-	time.Sleep(50 * time.Millisecond)
+// seederFor serves a store on a free local port.
+func seederFor(t *testing.T, s *store.Store) (*Seeder, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd := NewSeeder(ln, s, makeIdentity(t))
+	sd.Start()
+	t.Cleanup(sd.Stop)
+	return sd, ln.Addr().String()
+}
 
-	dialedConn, err := Dial("localhost:19001", idB)
+func dial(t *testing.T, addr, fileHash string) *PeerConn {
+	t.Helper()
+	pc, err := Dial(addr, makeIdentity(t), fileHash, "")
 	if err != nil {
 		t.Fatalf("Dial failed: %v", err)
 	}
-	defer dialedConn.Close()
+	t.Cleanup(pc.Close)
+	pc.SetDeadline(time.Now().Add(5 * time.Second))
+	return pc
+}
 
-	select {
-	case err := <-errCh:
-		t.Fatalf("listener error: %v", err)
-	case acceptedConn := <-connCh:
-		defer acceptedConn.Close()
+func TestConnectionAuthenticatesBothSides(t *testing.T) {
+	seederID, downloaderID := makeIdentity(t), makeIdentity(t)
+	fileHash := hash.HashBytes([]byte("file"))
 
-		if acceptedConn.RemotePeerID != dialedConn.LocalIdentity.PeerID {
-			t.Errorf("peer ID mismatch")
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	accepted := make(chan *PeerConn, 1)
+	go func() {
+		pc, err := accept(b, seederID, func(id string) (string, bool) {
+			return fileHash, id == protocol.LookupID(fileHash)
+		})
+		if err != nil {
+			t.Error(err)
 		}
+		accepted <- pc
+	}()
 
-		t.Logf("A accepted B: %s", acceptedConn.RemotePeerID[:12])
-		t.Logf("B dialed A: %s", dialedConn.RemotePeerID[:12])
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for connection")
+	pc, err := Open(a, downloaderID, fileHash, seederID.PeerID)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	seen := <-accepted
+	if pc.RemotePeerID != seederID.PeerID || seen == nil || seen.RemotePeerID != downloaderID.PeerID {
+		t.Fatal("peers did not learn each other's identity")
+	}
+	if seen.FileHash != fileHash {
+		t.Errorf("seeder picked file %s", seen.FileHash)
 	}
 }
 
-func TestSendAndReceivePacket(t *testing.T) {
-	idA := makeIdentity(t)
-	idB := makeIdentity(t)
+func TestUnsharedFileIsRefused(t *testing.T) {
+	_, _, _, addr := startSeeder(t, []byte("shared"))
+	_, err := Dial(addr, makeIdentity(t), hash.HashBytes([]byte("not shared")), "")
+	if err == nil {
+		t.Fatal("connected for a file the seeder does not have")
+	}
+}
 
-	ln, err := NewListener("19002", idA)
+func TestIncompleteFileIsNotServed(t *testing.T) {
+	_, s, _, addr := startSeeder(t, []byte("shared"))
+	partial, _ := chunk.Split(strings.NewReader("half downloaded"), 10, func(*chunk.Chunk) error { return nil })
+	s.WriteManifest(partial)
+
+	if _, err := Dial(addr, makeIdentity(t), partial.FileHash, ""); err == nil {
+		t.Fatal("connected for a file the seeder has not finished")
+	}
+}
+
+func TestWrongKeyIsRefused(t *testing.T) {
+	_, _, m, addr := startSeeder(t, []byte("shared"))
+
+	// right lookup ID, wrong key: someone who saw the lookup ID but not the hash
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("failed to create listener: %v", err)
+		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	preamble, _ := protocol.Preamble(protocol.LookupID(m.FileHash))
+	conn.Write(preamble)
+	guess := sha256.Sum256([]byte("guess"))
+	if _, err := crypto.Handshake(conn, makeIdentity(t).Private, guess[:], preamble, true); err == nil {
+		t.Fatal("handshake succeeded without the file hash")
+	}
+}
 
-	receivedCh := make(chan *protocol.Packet, 1)
+func TestWrongPeerIsRejected(t *testing.T) {
+	_, _, m, addr := startSeeder(t, []byte("shared"))
+	impostor := makeIdentity(t).PeerID
+	if _, err := Dial(addr, makeIdentity(t), m.FileHash, impostor); err == nil {
+		t.Fatal("accepted a peer with a different identity than expected")
+	}
+}
 
-	go func() {
-		pc, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer pc.Close()
-		pkt, err := pc.Receive()
-		if err != nil {
-			return
-		}
-		receivedCh <- pkt
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-
-	dialedConn, err := Dial("localhost:19002", idB)
+func TestOtherProtocolsAreRejectedQuickly(t *testing.T) {
+	_, _, _, addr := startSeeder(t, []byte("shared"))
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("Dial failed: %v", err)
+		t.Fatal(err)
 	}
-	defer dialedConn.Close()
-
-	if err := dialedConn.Send(protocol.PacketLookup, protocol.LookupPayload{
-		FileHash: "3a7bd3e2a7b9f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6",
-	}); err != nil {
-		t.Fatalf("Send failed: %v", err)
-	}
-
-	select {
-	case pkt := <-receivedCh:
-		if pkt.Type != protocol.PacketLookup {
-			t.Errorf("expected LOOKUP got %s", pkt.Type)
-		}
-		t.Logf("packet received: %s", pkt.Type)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for packet")
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	conn.Write([]byte("GET / HTTP/1.1\r\nHost: parcel\r\n\r\n"))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("seeder answered an HTTP request")
 	}
 }
