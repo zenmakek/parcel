@@ -247,6 +247,34 @@ func (s *Store) DeleteChunks(m *chunk.Manifest) error {
 	return s.index.Save(s.indexPath)
 }
 
+// RemoveOrphans deletes chunks that no file in the index uses, such as
+// those of a share that was cancelled. A share adds its file to the index
+// only at the end, so call this before any share starts. It returns how
+// many chunks it removed.
+func (s *Store) RemoveOrphans() (int, error) {
+	s.mu.RLock()
+	used := s.index.ChunksReferencedByOthers("")
+	s.mu.RUnlock()
+
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read store directory: %w", err)
+	}
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
+	removed := 0
+	for _, e := range entries {
+		chunkHash, ok := strings.CutSuffix(e.Name(), chunkExt)
+		if !ok || e.IsDir() || used[chunkHash] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.root, e.Name())); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 // StoreSize returns the total bytes used by all chunks on disk.
 func (s *Store) StoreSize() (int64, error) {
 	var total int64

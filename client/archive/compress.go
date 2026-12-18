@@ -35,7 +35,7 @@ func CompressFolder(sourcePath string, w io.Writer) (*Summary, error) {
 
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-	root := rootName(sourcePath)
+	root := RootName(sourcePath)
 	sum := &Summary{}
 
 	err = filepath.WalkDir(sourcePath, func(path string, d fs.DirEntry, err error) error {
@@ -118,9 +118,9 @@ func addEntry(tw *tar.Writer, path, name string, info fs.FileInfo, sum *Summary)
 	return nil
 }
 
-// rootName is the archive's top folder: the folder's own name, or a
+// RootName is the archive's top folder: the folder's own name, or a
 // placeholder when sharing a drive root such as "/" or "C:\".
-func rootName(path string) string {
+func RootName(path string) string {
 	base := filepath.Base(filepath.Clean(path))
 	if base == "." || base == ".." || strings.ContainsAny(base, `/\:`) {
 		return "folder"

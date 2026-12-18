@@ -141,3 +141,38 @@ func TestManifestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestSizeFor(t *testing.T) {
+	const gib = int64(1) << 30
+	tests := []struct {
+		total int64
+		want  int
+	}{
+		{0, DefaultChunkSize},
+		{16 * gib, DefaultChunkSize},
+		{16*gib + 1, 2 * DefaultChunkSize},
+		{100 * gib, 2 * 1024 * 1024},
+		{256 * gib, MaxChunkSize},
+		{1024 * gib, MaxChunkSize},
+	}
+	for _, tt := range tests {
+		if got := SizeFor(tt.total); got != tt.want {
+			t.Errorf("SizeFor(%d) = %d, want %d", tt.total, got, tt.want)
+		}
+	}
+}
+
+func TestAssembleFileReportsWrongFile(t *testing.T) {
+	good := []byte("hello")
+	m, _ := Split(bytes.NewReader(good), 10, func(*Chunk) error { return nil })
+	wrong := *m
+	wrong.FileHash = hash.HashBytes([]byte("other"))
+	err := AssembleFile(&wrong, filepath.Join(t.TempDir(), "out"), func(int) (*Chunk, error) { return &Chunk{Data: good}, nil })
+	if !errors.Is(err, ErrWrongFile) {
+		t.Errorf("expected ErrWrongFile, got %v", err)
+	}
+	err = AssembleFile(m, filepath.Join(t.TempDir(), "out"), func(int) (*Chunk, error) { return nil, errors.New("missing") })
+	if err == nil || errors.Is(err, ErrWrongFile) {
+		t.Errorf("a missing chunk is not a wrong file: %v", err)
+	}
+}

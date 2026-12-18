@@ -3,6 +3,7 @@ package chunk
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,10 @@ import (
 
 	"github.com/zenmakek/parcel/shared/hash"
 )
+
+// ErrWrongFile means every chunk matched the manifest but the whole file
+// did not match its hash, so the manifest itself was false.
+var ErrWrongFile = errors.New("assembled file does not match its hash")
 
 // readAhead is how many chunks AssembleFile loads at once. Reading several
 // files in parallel hides slow first reads, such as virus scans.
@@ -51,7 +56,7 @@ func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, er
 	}
 
 	if hex.EncodeToString(fileHash.Sum(nil)) != m.FileHash {
-		return fmt.Errorf("assembled file hash mismatch, expected %s", hash.Short(m.FileHash))
+		return fmt.Errorf("%w, expected %s", ErrWrongFile, hash.Short(m.FileHash))
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("failed to finish output file: %w", err)

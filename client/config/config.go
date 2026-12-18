@@ -1,10 +1,11 @@
-// Package config holds the client's network addresses.
+// Package config holds the client's addresses and folders.
 package config
 
 import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -15,12 +16,16 @@ const (
 	defaultP2PPort = "9000"
 )
 
-// Config holds every address the client dials or listens on.
+// Config holds every address the client dials or listens on, and the
+// folders it uses.
 type Config struct {
 	RelayAddr   string
 	TrackerAddr string
 	STUNAddr    string
 	P2PPort     string
+	Home        string // keys, store and logs
+	Downloads   string // where received files are saved
+	ForceRelay  bool   // never connect to peers directly, to test the relay
 }
 
 // Load reads the PARCEL_* environment variables. The tracker and STUN
@@ -47,13 +52,49 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid PARCEL_P2P_PORT: %w", err)
 	}
 
+	home, downloads := os.Getenv("PARCEL_HOME"), os.Getenv("PARCEL_DOWNLOADS")
+	if home == "" || downloads == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return Config{}, fmt.Errorf("failed to find your home folder, set PARCEL_HOME and PARCEL_DOWNLOADS: %w", err)
+		}
+		if home == "" {
+			home = filepath.Join(user, ".parcel")
+		}
+		if downloads == "" {
+			downloads = filepath.Join(user, "Downloads")
+		}
+	}
+
+	forceRelay := false
+	if v := os.Getenv("PARCEL_FORCE_RELAY"); v != "" {
+		if forceRelay, err = strconv.ParseBool(v); err != nil {
+			return Config{}, fmt.Errorf("invalid PARCEL_FORCE_RELAY %q: use 1 or 0", v)
+		}
+	}
+
 	return Config{
 		RelayAddr:   relay,
 		TrackerAddr: tracker,
 		STUNAddr:    stun,
 		P2PPort:     p2pPort,
+		Home:        home,
+		Downloads:   downloads,
+		ForceRelay:  forceRelay,
 	}, nil
 }
+
+// IdentityDir holds the client's keys.
+func (c Config) IdentityDir() string { return filepath.Join(c.Home, "identity") }
+
+// StoreDir holds chunks and the index of files.
+func (c Config) StoreDir() string { return filepath.Join(c.Home, "store") }
+
+// LogDir holds the log file.
+func (c Config) LogDir() string { return filepath.Join(c.Home, "logs") }
+
+// LockPath is held while Parcel runs, so only one runs per home folder.
+func (c Config) LockPath() string { return filepath.Join(c.Home, "parcel.lock") }
 
 // checkAddr validates a host:port address and returns its host.
 func checkAddr(name, addr string) (string, error) {
