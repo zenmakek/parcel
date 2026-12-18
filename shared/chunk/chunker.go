@@ -1,6 +1,8 @@
 package chunk
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -17,85 +19,67 @@ type Chunk struct {
 	Size  int
 }
 
-// ChunkFile splits a file into fixed-size chunks.
-// Returns a slice of Chunk structs, each with its index, hash, and data.
-// The last chunk may be smaller than ChunkSize.
-func ChunkFile(path string, chunkSize int) ([]*Chunk, error) {
+// Split reads r once, passing each chunk to fn as it is read, so large
+// files never sit in memory. The last chunk may be smaller than chunkSize.
+// The returned manifest has every field set except Filename and IsArchive.
+func Split(r io.Reader, chunkSize int, fn func(*Chunk) error) (*Manifest, error) {
 	if chunkSize <= 0 {
 		chunkSize = DefaultChunkSize
 	}
 
+	m := &Manifest{ChunkSize: chunkSize, ChunkHashes: []string{}}
+	fileHash := sha256.New()
+
+	for {
+		data := make([]byte, chunkSize)
+		n, err := io.ReadFull(r, data)
+		if n > 0 {
+			data = data[:n]
+			fileHash.Write(data)
+
+			c := &Chunk{Index: m.ChunkCount, Hash: hash.HashBytes(data), Data: data, Size: n}
+			if err := fn(c); err != nil {
+				return nil, fmt.Errorf("failed to process chunk %d: %w", c.Index, err)
+			}
+
+			m.ChunkHashes = append(m.ChunkHashes, c.Hash)
+			m.ChunkCount++
+			m.TotalSize += int64(n)
+		}
+
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read chunk %d: %w", m.ChunkCount, err)
+		}
+	}
+
+	m.FileHash = hex.EncodeToString(fileHash.Sum(nil))
+	return m, nil
+}
+
+// ChunkFile splits a file into chunks held in memory.
+// Use Split for files of unknown size.
+func ChunkFile(path string, chunkSize int) ([]*Chunk, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file for chunking: %w", err)
 	}
 	defer f.Close()
 
-	var chunks []*Chunk
-	buf := make([]byte, chunkSize)
-	index := 0
-
-	for {
-		n, err := io.ReadFull(f, buf)
-		if n > 0 {
-			data := make([]byte, n)
-			copy(data, buf[:n])
-
-			chunk := &Chunk{
-				Index: index,
-				Hash:  hash.HashBytes(data),
-				Data:  data,
-				Size:  n,
-			}
-			chunks = append(chunks, chunk)
-			index++
-		}
-
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to read chunk %d: %w", index, err)
-		}
-	}
-
-	return chunks, nil
+	return ChunkReader(f, chunkSize)
 }
 
-// ChunkReader splits an io.Reader into chunks.
-// Used when the source is a network stream or buffer, not a file.
+// ChunkReader splits an io.Reader into chunks held in memory.
 func ChunkReader(r io.Reader, chunkSize int) ([]*Chunk, error) {
-	if chunkSize <= 0 {
-		chunkSize = DefaultChunkSize
-	}
-
 	var chunks []*Chunk
-	buf := make([]byte, chunkSize)
-	index := 0
-
-	for {
-		n, err := io.ReadFull(r, buf)
-		if n > 0 {
-			data := make([]byte, n)
-			copy(data, buf[:n])
-
-			chunk := &Chunk{
-				Index: index,
-				Hash:  hash.HashBytes(data),
-				Data:  data,
-				Size:  n,
-			}
-			chunks = append(chunks, chunk)
-			index++
-		}
-
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to read chunk %d: %w", index, err)
-		}
+	_, err := Split(r, chunkSize, func(c *Chunk) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	return chunks, nil
 }

@@ -12,8 +12,6 @@ import (
 	"github.com/zenmakek/parcel/client/logx"
 )
 
-const maxFileSize = 100 * 1024 * 1024 // 100MB
-
 func ExtractArchive(archivePath string, destDir string) error {
 	if !strings.HasSuffix(archivePath, ".tar.gz") {
 		return fmt.Errorf("not a .tar.gz file: %s", archivePath)
@@ -59,21 +57,19 @@ func ExtractArchive(archivePath string, destDir string) error {
 				return fmt.Errorf("failed to create parent dir for %s: %w", destPath, err)
 			}
 
-			if header.Size > maxFileSize {
-				return fmt.Errorf("file too large: %s (%d bytes)", header.Name, header.Size)
-			}
-
 			outFile, err := os.Create(destPath)
 			if err != nil {
 				return fmt.Errorf("failed to create file %s: %w", destPath, err)
 			}
 
-			if _, err := io.CopyN(outFile, tarReader, header.Size); err != nil && err != io.EOF {
-				outFile.Close()
+			_, err = io.CopyN(outFile, tarReader, header.Size)
+			if closeErr := outFile.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				os.Remove(destPath)
 				return fmt.Errorf("failed to write file %s: %w", destPath, err)
 			}
-
-			outFile.Close()
 
 		default:
 			logx.Printf("[archive] skipping unsupported entry type: %s", header.Name)

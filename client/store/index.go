@@ -4,14 +4,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/zenmakek/parcel/shared/chunk"
 )
 
 // indexEntry stores a manifest and its completion status.
 type indexEntry struct {
-	Manifest  *chunk.Manifest `json:"manifest"`
-	Complete  bool            `json:"complete"`
+	Manifest *chunk.Manifest `json:"manifest"`
+	Complete bool            `json:"complete"`
 }
 
 // Index maps file_hash → manifest + completion state.
@@ -69,10 +70,12 @@ func (idx *Index) Save(path string) error {
 }
 
 // AddManifest adds or updates a manifest entry in the index.
+// An entry that was already complete stays complete.
 func (idx *Index) AddManifest(m *chunk.Manifest) {
+	old, ok := idx.Entries[m.FileHash]
 	idx.Entries[m.FileHash] = &indexEntry{
 		Manifest: m,
-		Complete: false,
+		Complete: ok && old.Complete,
 	}
 }
 
@@ -122,6 +125,7 @@ func (idx *Index) ListComplete() []*chunk.Manifest {
 			manifests = append(manifests, entry.Manifest)
 		}
 	}
+	sortByName(manifests)
 	return manifests
 }
 
@@ -134,5 +138,17 @@ func (idx *Index) ListIncomplete() []*chunk.Manifest {
 			manifests = append(manifests, entry.Manifest)
 		}
 	}
+	sortByName(manifests)
 	return manifests
+}
+
+// sortByName keeps lists stable, since map order is random.
+func sortByName(manifests []*chunk.Manifest) {
+	sort.Slice(manifests, func(i, j int) bool {
+		a, b := manifests[i], manifests[j]
+		if a.Filename != b.Filename {
+			return a.Filename < b.Filename
+		}
+		return a.FileHash < b.FileHash
+	})
 }

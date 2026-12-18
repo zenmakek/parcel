@@ -68,7 +68,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(5 * time.Minute))
 	reader := bufio.NewReader(conn)
 
-	helloRaw, err := reader.ReadString('\n')
+	helloRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		fmt.Printf("[relay] failed to read hello from %s: %v\n", conn.RemoteAddr(), err)
 		return
@@ -139,7 +139,7 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 
 	fmt.Printf("[relay] OTP issued: %s\n", generatedOTP)
 
-	initRaw, err := reader.ReadString('\n')
+	initRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		fmt.Printf("[relay] sender disconnected before transfer init: %v\n", err)
 		s.registry.Destroy(generatedOTP)
@@ -223,7 +223,7 @@ func (s *Server) handleSender(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *Server) handleReceiver(conn net.Conn, reader *bufio.Reader) {
-	joinRaw, err := reader.ReadString('\n')
+	joinRaw, err := protocol.ReadLine(reader, protocol.MaxServerLine)
 	if err != nil {
 		fmt.Printf("[relay] failed to read OTP join: %v\n", err)
 		return

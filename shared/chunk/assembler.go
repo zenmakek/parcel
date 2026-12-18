@@ -1,14 +1,58 @@
 package chunk
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
-	"sort"
 
 	"github.com/zenmakek/parcel/shared/hash"
 )
 
-// Assembler collects chunks and writes the final file when complete.
+// AssembleFile writes a file to destPath, loading one chunk at a time
+// through read. Data goes to destPath+".part" first and is renamed only
+// once the whole file matches the manifest.
+func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, error)) (err error) {
+	partPath := destPath + ".part"
+	out, err := os.Create(partPath)
+	if err != nil {
+		return fmt.Errorf("failed to create output file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			out.Close() // harmless if already closed
+			os.Remove(partPath)
+		}
+	}()
+
+	fileHash := sha256.New()
+	for i := 0; i < m.ChunkCount; i++ {
+		c, err := read(i)
+		if err != nil {
+			return fmt.Errorf("failed to load chunk %d: %w", i, err)
+		}
+		if err := m.VerifyChunk(i, c.Data); err != nil {
+			return fmt.Errorf("chunk verification failed: %w", err)
+		}
+		if _, err := out.Write(c.Data); err != nil {
+			return fmt.Errorf("failed to write chunk %d: %w", i, err)
+		}
+		fileHash.Write(c.Data)
+	}
+
+	if hex.EncodeToString(fileHash.Sum(nil)) != m.FileHash {
+		return fmt.Errorf("assembled file hash mismatch, expected %s", hash.Short(m.FileHash))
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("failed to finish output file: %w", err)
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
+		return fmt.Errorf("failed to move finished file into place: %w", err)
+	}
+	return nil
+}
+
+// Assembler collects chunks in memory and writes the file when complete.
 type Assembler struct {
 	manifest *Manifest
 	chunks   map[int]*Chunk
@@ -49,35 +93,9 @@ func (a *Assembler) Assemble(destPath string) error {
 		have, total := a.Progress()
 		return fmt.Errorf("cannot assemble: have %d of %d chunks", have, total)
 	}
-
-	indices := make([]int, 0, len(a.chunks))
-	for i := range a.chunks {
-		indices = append(indices, i)
-	}
-	sort.Ints(indices)
-
-	outFile, err := os.Create(destPath)
-	if err != nil {
-		return fmt.Errorf("failed to create output file: %w", err)
-	}
-	defer outFile.Close()
-
-	for _, i := range indices {
-		chunk := a.chunks[i]
-		if _, err := outFile.Write(chunk.Data); err != nil {
-			return fmt.Errorf("failed to write chunk %d: %w", i, err)
-		}
-	}
-
-	ok, err := hash.Verify(destPath, a.manifest.FileHash)
-	if err != nil {
-		return fmt.Errorf("failed to verify assembled file: %w", err)
-	}
-	if !ok {
-		return fmt.Errorf("assembled file hash mismatch — file may be corrupt")
-	}
-
-	return nil
+	return AssembleFile(a.manifest, destPath, func(i int) (*Chunk, error) {
+		return a.chunks[i], nil
+	})
 }
 
 // HaveChunks returns a map of which chunk indices have been received.

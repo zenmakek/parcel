@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bufio"
 	"fmt"
 	"net"
 	"strings"
@@ -20,6 +21,7 @@ func DiscoverPublicAddress(stunAddr string, id *identity.Identity) (string, erro
 		return "", fmt.Errorf("failed to connect to STUN server: %w", err)
 	}
 	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	req, err := protocol.Encode(protocol.PacketSTUNRequest, protocol.STUNRequestPayload{
 		PeerID: id.PeerID,
@@ -32,14 +34,12 @@ func DiscoverPublicAddress(stunAddr string, id *identity.Identity) (string, erro
 		return "", fmt.Errorf("failed to send STUN request: %w", err)
 	}
 
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
+	line, err := protocol.ReadLine(bufio.NewReader(conn), protocol.MaxServerLine)
 	if err != nil {
 		return "", fmt.Errorf("failed to read STUN response: %w", err)
 	}
 
-	packet, err := protocol.Decode(strings.TrimSpace(string(buf[:n])))
+	packet, err := protocol.Decode(strings.TrimSpace(line))
 	if err != nil {
 		return "", fmt.Errorf("failed to decode STUN response: %w", err)
 	}

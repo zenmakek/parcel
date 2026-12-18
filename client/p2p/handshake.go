@@ -5,23 +5,27 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
+const (
+	handshakeTimeout = 10 * time.Second
+	maxHandshakeLine = 4 * 1024
+)
+
 // PeerConn represents an authenticated connection to a remote peer.
 type PeerConn struct {
-	conn interface {
-		Read([]byte) (int, error)
-		Write([]byte) (int, error)
-		Close() error
-	}
+	conn            net.Conn
 	reader          *bufio.Reader
 	mu              sync.Mutex
+	maxLine         int // largest packet accepted from the peer
 	RemotePeerID    string
 	RemotePublicKey ed25519.PublicKey
 	LocalIdentity   *identity.Identity
@@ -30,11 +34,11 @@ type PeerConn struct {
 // handshake performs mutual identity exchange over a connection.
 // Both peers send their PeerID and public key, verify each other,
 // then sign a challenge to prove key ownership.
-func handshake(conn interface {
-	Read([]byte) (int, error)
-	Write([]byte) (int, error)
-	Close() error
-}, id *identity.Identity) (*PeerConn, error) {
+// The whole exchange must finish within handshakeTimeout.
+func handshake(conn net.Conn, id *identity.Identity) (*PeerConn, error) {
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return nil, fmt.Errorf("failed to set handshake deadline: %w", err)
+	}
 	reader := bufio.NewReader(conn)
 
 	// send our hello with public key
@@ -50,7 +54,7 @@ func handshake(conn interface {
 	}
 
 	// read remote hello
-	line, err := reader.ReadString('\n')
+	line, err := protocol.ReadLine(reader, maxHandshakeLine)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read remote hello: %w", err)
 	}
@@ -88,7 +92,7 @@ func handshake(conn interface {
 	}
 
 	// read remote signature
-	sigLine, err := reader.ReadString('\n')
+	sigLine, err := protocol.ReadLine(reader, maxHandshakeLine)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read remote signature: %w", err)
 	}
@@ -112,9 +116,14 @@ func handshake(conn interface {
 		return nil, fmt.Errorf("remote peer failed signature verification")
 	}
 
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, fmt.Errorf("failed to clear handshake deadline: %w", err)
+	}
+
 	return &PeerConn{
 		conn:            conn,
 		reader:          reader,
+		maxLine:         protocol.MaxPeerLine,
 		RemotePeerID:    remotePeerID,
 		RemotePublicKey: remotePub,
 		LocalIdentity:   id,
@@ -135,7 +144,7 @@ func (pc *PeerConn) Send(packetType string, payload any) error {
 
 // Receive reads and decodes the next packet from the remote peer.
 func (pc *PeerConn) Receive() (*protocol.Packet, error) {
-	line, err := pc.reader.ReadString('\n')
+	line, err := protocol.ReadLine(pc.reader, pc.maxLine)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read packet: %w", err)
 	}

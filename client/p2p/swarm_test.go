@@ -86,8 +86,8 @@ func TestSwarmDownload(t *testing.T) {
 	manifest := &chunk.Manifest{
 		FileHash:    fileHash,
 		Filename:    "test.bin",
-		TotalSize:   int64(len(chunkData[0]) * 3),
-		ChunkSize:   chunk.DefaultChunkSize,
+		TotalSize:   int64(len(chunkData[0]) + len(chunkData[1]) + len(chunkData[2])),
+		ChunkSize:   len(chunkData[0]),
 		ChunkCount:  3,
 		ChunkHashes: hashes,
 	}
