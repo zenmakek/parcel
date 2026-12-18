@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -25,19 +26,21 @@ const (
 )
 
 type SendModel struct {
-	relayAddr string
-	state    sendState
-	input    textinput.Model
-	meta     *transfer.Metadata
-	fileHash string
-	errorMsg string
-	bytesSent int64
-	confirm  string
+	relayAddr   string
+	state       sendState
+	input       textinput.Model
+	meta        *transfer.Metadata
+	fileHash    string
+	archivePath string
+	errorMsg    string
+	bytesSent   int64
+	confirm     string
 }
 
 type hashDoneMsg struct {
-	fileHash string
-	err      error
+	fileHash    string
+	archivePath string
+	err         error
 }
 
 type sendDoneMsg struct {
@@ -112,6 +115,7 @@ func (m SendModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.fileHash = msg.fileHash
+		m.archivePath = msg.archivePath
 		m.state = sendStateWaitingReceiver
 		return m, m.startSeed()
 
@@ -136,10 +140,12 @@ func (m SendModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m SendModel) hashFile() tea.Cmd {
 	return func() tea.Msg {
 		path := m.meta.OriginalPath
+		archivePath := ""
 
+		// a temp file, so nothing beside the folder is overwritten
 		if m.meta.IsArchive {
-			archivePath := archive.ArchivePath(path)
-			if err := archive.CompressFolder(path, archivePath); err != nil {
+			var err error
+			if archivePath, err = compressToTemp(path); err != nil {
 				return hashDoneMsg{err: err}
 			}
 			path = archivePath
@@ -147,14 +153,34 @@ func (m SendModel) hashFile() tea.Cmd {
 
 		h, err := hash.HashFile(path)
 		if err != nil {
+			os.Remove(archivePath)
 			return hashDoneMsg{err: err}
 		}
-		return hashDoneMsg{fileHash: h}
+		return hashDoneMsg{fileHash: h, archivePath: archivePath}
 	}
+}
+
+func compressToTemp(folder string) (string, error) {
+	f, err := os.CreateTemp("", "parcel-*.tar.gz")
+	if err != nil {
+		return "", fmt.Errorf("failed to create temp archive: %w", err)
+	}
+	_, err = archive.CompressFolder(folder, f)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func (m SendModel) startSeed() tea.Cmd {
 	return func() tea.Msg {
+		if m.archivePath != "" {
+			defer os.Remove(m.archivePath)
+		}
 		conn, err := net.Dial("tcp", m.relayAddr)
 		if err != nil {
 			return sendDoneMsg{err: fmt.Errorf("could not connect to relay: %w", err)}
@@ -163,13 +189,16 @@ func (m SendModel) startSeed() tea.Cmd {
 
 		meta := m.meta
 		if meta.IsArchive {
-			archivePath := archive.ArchivePath(meta.OriginalPath)
-			newMeta, err := transfer.Inspect(archivePath)
+			info, err := os.Stat(m.archivePath)
 			if err != nil {
 				return sendDoneMsg{err: err}
 			}
-			newMeta.IsArchive = true
-			meta = newMeta
+			meta = &transfer.Metadata{
+				OriginalPath: m.archivePath,
+				Filename:     m.meta.Filename,
+				Size:         info.Size(),
+				IsArchive:    true,
+			}
 		}
 
 		if err := transfer.SendFile(conn, meta); err != nil {

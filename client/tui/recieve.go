@@ -2,10 +2,10 @@ package tui
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"net"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -111,12 +111,18 @@ func (m ReceiveModel) startReceive(fileHash string) tea.Cmd {
 		}
 
 		if isArchive {
-			if err := archive.ExtractArchive(receivedPath, downloadDir); err != nil {
+			defer os.Remove(receivedPath)
+			// a new folder, so no existing file can be overwritten
+			name := strings.TrimSuffix(filepath.Base(receivedPath), ".tar.gz")
+			folder, err := transfer.MkdirUnique(downloadDir, name)
+			if err != nil {
+				return receiveResultMsg{err: err}
+			}
+			if _, err := archive.ExtractArchive(receivedPath, folder); err != nil {
+				os.RemoveAll(folder)
 				return receiveResultMsg{err: fmt.Errorf("extraction failed: %w", err)}
 			}
-			archive.CleanupArchive(receivedPath)
-			folderName := strings.TrimSuffix(filepath.Base(receivedPath), ".tar.gz")
-			return receiveResultMsg{path: filepath.Join(downloadDir, folderName)}
+			return receiveResultMsg{path: folder}
 		}
 
 		return receiveResultMsg{path: receivedPath}

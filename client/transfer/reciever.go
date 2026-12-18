@@ -6,8 +6,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/utils"
@@ -76,12 +74,11 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 
 	logx.Printf("[transfer] incoming: %s (%d bytes)", initPayload.Filename, initPayload.Size)
 
-	destPath := resolveDestPath(downloadDir, initPayload.Filename)
-
-	outFile, err := os.Create(destPath)
+	outFile, err := CreateUnique(downloadDir, initPayload.Filename)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to create destination file: %w", err)
 	}
+	destPath := outFile.Name()
 
 	// read from reader, not conn: it may already hold the first file bytes
 	progress := utils.NewProgressReader(reader, initPayload.Size, nil)
@@ -99,25 +96,3 @@ func ReceiveFile(conn net.Conn, otp string, downloadDir string) (string, bool, e
 	return destPath, initPayload.IsArchive, nil
 }
 
-func resolveDestPath(dir string, filename string) string {
-	filename = SafeFilename(filename)
-	base := strings.TrimSuffix(filename, filepath.Ext(filename))
-	ext := filepath.Ext(filename)
-
-	if ext == ".gz" {
-		base = strings.TrimSuffix(base, ".tar")
-		ext = ".tar.gz"
-	}
-
-	dest := filepath.Join(dir, filename)
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
-		return dest
-	}
-
-	for i := 1; ; i++ {
-		candidate := filepath.Join(dir, fmt.Sprintf("%s(%d)%s", base, i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-	}
-}

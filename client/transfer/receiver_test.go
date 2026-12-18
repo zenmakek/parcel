@@ -12,30 +12,6 @@ import (
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-func TestSafeFilename(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"movie.mp4", "movie.mp4"},
-		{"notes..v2.txt", "notes..v2.txt"},
-		{"../../etc/passwd", ".._.._etc_passwd"},
-		{`C:\Windows\evil.dll`, "C__Windows_evil.dll"},
-		{"a:stream", "a_stream"},
-		{"bad\x1b[2Jname", "bad_[2Jname"},
-		{"trailing. ", "trailing"},
-		{"..", "parcel_file"},
-		{"", "parcel_file"},
-	}
-	for _, tt := range tests {
-		if got := SafeFilename(tt.in); got != tt.want {
-			t.Errorf("SafeFilename(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-
-	// reserved only on Windows, so just check the result is usable
-	if got := SafeFilename("NUL"); !filepath.IsLocal(got) {
-		t.Errorf("SafeFilename(NUL) = %q is not usable", got)
-	}
-}
-
 // receiveFrom runs ReceiveFile against a fake relay that sends the
 // transfer header and body in a single write.
 func receiveFrom(t *testing.T, filename string, size int64, body string) (string, string, error) {

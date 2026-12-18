@@ -6,87 +6,135 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/client/transfer"
 )
 
-func ExtractArchive(archivePath string, destDir string) error {
-	if !strings.HasSuffix(archivePath, ".tar.gz") {
-		return fmt.Errorf("not a .tar.gz file: %s", archivePath)
-	}
-
-	inFile, err := os.Open(archivePath)
+// ExtractArchive unpacks a gzipped tar into folder, which the caller has
+// just created, so nothing that already existed can be overwritten. If
+// the archive starts with a single top folder, as CompressFolder writes
+// it, that folder's contents go straight into folder. Names that are not
+// valid on this system are made safe, and links and special files are
+// skipped. A path that tries to leave folder fails the whole extraction.
+func ExtractArchive(archivePath string, folder string) (*Summary, error) {
+	in, err := os.Open(archivePath)
 	if err != nil {
-		return fmt.Errorf("failed to open archive: %w", err)
+		return nil, fmt.Errorf("failed to open archive: %w", err)
 	}
-	defer inFile.Close()
+	defer in.Close()
 
-	gzReader, err := gzip.NewReader(inFile)
+	gz, err := gzip.NewReader(in)
 	if err != nil {
-		return fmt.Errorf("failed to create gzip reader: %w", err)
+		return nil, fmt.Errorf("failed to read archive: %w", err)
 	}
-	defer gzReader.Close()
+	defer gz.Close()
 
-	tarReader := tar.NewReader(gzReader)
+	tr := tar.NewReader(gz)
+	sum := &Summary{}
+	root, seen := "", false
 
 	for {
-		header, err := tarReader.Next()
+		header, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("failed to read tar entry: %w", err)
+			return nil, fmt.Errorf("failed to read tar entry: %w", err)
 		}
-
 		if err := validateTarPath(header.Name); err != nil {
-			return fmt.Errorf("unsafe tar entry rejected: %w", err)
+			return nil, fmt.Errorf("unsafe tar entry rejected: %w", err)
 		}
 
-		destPath := filepath.Join(destDir, header.Name)
+		name := path.Clean(strings.ReplaceAll(header.Name, `\`, "/"))
+		if name == "." {
+			continue // "./", written by tar -C dir .
+		}
+		if !seen {
+			seen = true
+			if header.Typeflag == tar.TypeDir && !strings.Contains(name, "/") {
+				root = name
+			}
+		}
+		if root != "" {
+			if name == root {
+				continue
+			}
+			name = strings.TrimPrefix(name, root+"/")
+		}
+		dest := filepath.Join(folder, localPath(name))
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(destPath, 0755); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", destPath, err)
+			if err := os.MkdirAll(dest, 0755); err != nil {
+				return nil, fmt.Errorf("failed to create directory %s: %w", dest, err)
 			}
 
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-				return fmt.Errorf("failed to create parent dir for %s: %w", destPath, err)
+			if err := writeFile(dest, tr, header.Size); err != nil {
+				return nil, err
 			}
-
-			outFile, err := os.Create(destPath)
-			if err != nil {
-				return fmt.Errorf("failed to create file %s: %w", destPath, err)
-			}
-
-			_, err = io.CopyN(outFile, tarReader, header.Size)
-			if closeErr := outFile.Close(); err == nil {
-				err = closeErr
-			}
-			if err != nil {
-				os.Remove(destPath)
-				return fmt.Errorf("failed to write file %s: %w", destPath, err)
-			}
+			sum.Files++
+			sum.Bytes += header.Size
 
 		default:
-			logx.Printf("[archive] skipping unsupported entry type: %s", header.Name)
+			sum.Skipped = append(sum.Skipped, header.Name)
 		}
 	}
 
-	logx.Printf("[archive] extracted: %s → %s", archivePath, destDir)
+	if len(sum.Skipped) > 0 {
+		logx.Printf("[archive] skipped %d links or special files", len(sum.Skipped))
+	}
+	logx.Printf("[archive] extracted %d files, %d bytes into %s", sum.Files, sum.Bytes, folder)
+	return sum, nil
+}
+
+func writeFile(dest string, r io.Reader, size int64) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return fmt.Errorf("failed to create parent dir for %s: %w", dest, err)
+	}
+	out, err := os.Create(dest)
+	if err != nil {
+		return fmt.Errorf("failed to create file %s: %w", dest, err)
+	}
+
+	_, err = io.CopyN(out, r, size)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(dest)
+		return fmt.Errorf("failed to write file %s: %w", dest, err)
+	}
 	return nil
 }
 
-func validateTarPath(path string) error {
-	// filepath.IsAbs misses rooted paths like "/etc/passwd" on Windows
-	if strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`) {
-		return fmt.Errorf("absolute path rejected: %s", path)
+// localPath turns a checked, slash-separated entry name into a path that
+// is valid here, renaming parts Windows would reject, such as "a:b".
+func localPath(name string) string {
+	parts := strings.Split(name, "/")
+	for i, p := range parts {
+		parts[i] = transfer.SafeFilename(p)
 	}
-	if !filepath.IsLocal(path) {
-		return fmt.Errorf("path escapes destination: %s", path)
+	return filepath.Join(parts...)
+}
+
+// validateTarPath rejects names that could point outside the destination.
+func validateTarPath(name string) error {
+	// filepath.IsAbs misses rooted paths like "/etc/passwd" on Windows
+	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || filepath.VolumeName(name) != "" {
+		return fmt.Errorf("absolute path rejected: %s", name)
+	}
+	if name == "" {
+		return fmt.Errorf("empty name rejected")
+	}
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return fmt.Errorf("path escapes destination: %s", name)
+		}
 	}
 	return nil
 }

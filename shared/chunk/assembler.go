@@ -5,23 +5,24 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/zenmakek/parcel/shared/hash"
 )
 
 // AssembleFile writes a file to destPath, loading one chunk at a time
-// through read. Data goes to destPath+".part" first and is renamed only
-// once the whole file matches the manifest.
+// through read. Data goes to a hidden temp file beside destPath and is
+// renamed only once the whole file matches the manifest. The rename
+// replaces destPath, so callers claim a free name first.
 func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, error)) (err error) {
-	partPath := destPath + ".part"
-	out, err := os.Create(partPath)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".parcel-*.part")
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
 	defer func() {
 		if err != nil {
 			out.Close() // harmless if already closed
-			os.Remove(partPath)
+			os.Remove(out.Name())
 		}
 	}()
 
@@ -46,7 +47,7 @@ func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, er
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("failed to finish output file: %w", err)
 	}
-	if err := os.Rename(partPath, destPath); err != nil {
+	if err := os.Rename(out.Name(), destPath); err != nil {
 		return fmt.Errorf("failed to move finished file into place: %w", err)
 	}
 	return nil
