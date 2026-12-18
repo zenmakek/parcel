@@ -1,15 +1,18 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/zenmakek/parcel/client/node"
 )
 
 type HomeModel struct {
-	cursor    int
-	peerID    string
-	storeSize int64
+	cursor int
+	peerID string
+	status node.Status
+	files  []node.File
 }
 
 type menuItem struct {
@@ -19,61 +22,56 @@ type menuItem struct {
 
 var menuItems = []menuItem{
 	{"Send", "Share a file or folder"},
-	{"Receive", "Enter a hash to download"},
-	{"Seeds", "View seeding status"},
+	{"Receive", "Download with a code"},
+	{"Seeds", "Files you share, and unfinished downloads"},
 	{"Quit", "Exit Parcel"},
 }
 
-func NewHomeModel(peerID string, storeSize int64) HomeModel {
-	return HomeModel{cursor: 0, peerID: peerID, storeSize: storeSize}
+func NewHomeModel(peerID string) HomeModel {
+	return HomeModel{peerID: peerID}
 }
 
-func (m HomeModel) Init() tea.Cmd { return nil }
-
-func (m HomeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.cursor < len(menuItems)-1 {
-				m.cursor++
-			}
-		case "enter", " ":
-			switch m.cursor {
-			case 0:
-				return m, navigateTo(screenSend)
-			case 1:
-				return m, navigateTo(screenReceive)
-			case 2:
-				return m, navigateTo(screenSeeds)
-			case 3:
-				return m, tea.Quit
-			}
-		case "q", "ctrl+c":
-			return m, tea.Quit
+func (m HomeModel) Update(msg tea.Msg) (HomeModel, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	switch k.String() {
+	case "up", "k":
+		m.cursor = max(m.cursor-1, 0)
+	case "down", "j":
+		m.cursor = min(m.cursor+1, len(menuItems)-1)
+	case "enter", " ":
+		switch m.cursor {
+		case 0:
+			return m, navigateTo(screenSend)
+		case 1:
+			return m, navigateTo(screenReceive)
+		case 2:
+			return m, navigateTo(screenSeeds)
+		case 3:
+			return m, requestQuit
 		}
+	case "q":
+		return m, requestQuit
 	}
 	return m, nil
 }
 
 func (m HomeModel) View() string {
 	banner := styleTitle.Render(`
-  ██████╗  █████╗ ██████╗  ██████╗███████╗██╗     
-  ██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔════╝██║     
-  ██████╔╝███████║██████╔╝██║     █████╗  ██║     
-  ██╔═══╝ ██╔══██║██╔══██╗██║     ██╔══╝  ██║     
+  ██████╗  █████╗ ██████╗  ██████╗███████╗██╗
+  ██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔════╝██║
+  ██████╔╝███████║██████╔╝██║     █████╗  ██║
+  ██╔═══╝ ██╔══██║██╔══██╗██║     ██╔══╝  ██║
   ██║     ██║  ██║██║  ██║╚██████╗███████╗███████╗
   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚══════╝`)
 
 	subtitle := styleSubtitle.Render("  No accounts. No links. Just a code.") + "\n"
 
-	peerLine := styleMuted.Render(fmt.Sprintf("  Peer ID: %s", shortID(m.peerID)))
-	storeLine := styleMuted.Render(fmt.Sprintf("  Store:   %s", humanBytes(m.storeSize)))
-	info := peerLine + "\n" + storeLine + "\n\n"
+	info := infoLine("Server", serverText(m.status)) +
+		infoLine("Sharing", sharingText(m.files, m.status.Uploads)) +
+		infoLine("Peer ID", styleMuted.Render(shortID(m.peerID))) + "\n"
 
 	menu := ""
 	for i, item := range menuItems {
@@ -87,26 +85,41 @@ func (m HomeModel) View() string {
 		menu += fmt.Sprintf("%s%s\n%s\n\n", cursor, label, desc)
 	}
 
-	help := styleMuted.Render("  ↑/↓ navigate  •  enter select  •  q quit")
-	return banner + "\n" + subtitle + "\n" + info + menu + help
+	return banner + "\n" + subtitle + "\n" + info + menu + help("↑/↓ move", "enter select", "q quit")
 }
 
-func shortID(id string) string {
-	if len(id) <= 12 {
-		return id
-	}
-	return id[:12] + "..."
+func infoLine(name, value string) string {
+	return styleMuted.Render(fmt.Sprintf("  %-9s", name)) + value + "\n"
 }
 
-func humanBytes(b int64) string {
-	const MB = 1024 * 1024
-	const KB = 1024
+// serverText says whether others can find this client's files.
+func serverText(s node.Status) string {
 	switch {
-	case b >= MB:
-		return fmt.Sprintf("%.1f MB", float64(b)/MB)
-	case b >= KB:
-		return fmt.Sprintf("%.1f KB", float64(b)/KB)
+	case s.Online:
+		return styleSuccess.Render("● online")
+	case s.Err == nil:
+		return styleMuted.Render("● connecting…")
+	case errors.Is(s.Err, node.ErrServerUnreachable):
+		return styleError.Render("● can't reach the Parcel server") + styleMuted.Render(", retrying")
 	default:
-		return fmt.Sprintf("%d B", b)
+		return styleError.Render("● " + s.Err.Error())
 	}
+}
+
+func sharingText(files []node.File, uploads int) string {
+	n, size := 0, int64(0)
+	for _, f := range files {
+		if f.Complete {
+			n++
+			size += f.Size
+		}
+	}
+	text := "nothing yet"
+	if n > 0 {
+		text = fmt.Sprintf("%s, %s", count(n, "file", "files"), humanBytes(size))
+	}
+	if uploads > 0 {
+		text += "  ·  " + count(uploads, "person", "people") + " downloading from you"
+	}
+	return styleNormal.Render(text)
 }

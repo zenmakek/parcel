@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,102 +18,29 @@ import (
 	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/client/tracker"
-	"github.com/zenmakek/parcel/server/relay"
-	servertracker "github.com/zenmakek/parcel/server/tracker"
+	"github.com/zenmakek/parcel/server/servertest"
 	"github.com/zenmakek/parcel/shared/chunk"
 	"github.com/zenmakek/parcel/shared/hash"
 	"github.com/zenmakek/parcel/shared/protocol"
 )
 
 func TestMain(m *testing.M) {
-	// loopback only, which needs no firewall permission
-	listen = func(string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
 	retryDelay = 20 * time.Millisecond
 	os.Exit(m.Run())
 }
 
-// server is a tracker and a relay on local ports. It keeps a copy of
-// every byte they receive or send.
-type server struct {
-	trackerAddr, relayAddr string
-
-	mu   sync.Mutex
-	seen bytes.Buffer
-}
-
-func startServer(t *testing.T) *server {
-	t.Helper()
-	s := &server{}
-	tr := servertracker.New()
-	s.trackerAddr = s.listen(t, tr.Serve)
-	s.relayAddr = s.listen(t, relay.New(tr).Serve)
-	return s
-}
-
-func (s *server) listen(t *testing.T, serve func(net.Listener) error) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go serve(&recorder{Listener: ln, s: s})
-	t.Cleanup(func() { ln.Close() })
-	return ln.Addr().String()
-}
-
-func (s *server) record(p []byte) {
-	s.mu.Lock()
-	s.seen.Write(p)
-	s.mu.Unlock()
-}
-
-func (s *server) saw(needle []byte) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return bytes.Contains(s.seen.Bytes(), needle)
-}
-
-type recorder struct {
-	net.Listener
-	s *server
-}
-
-func (r *recorder) Accept() (net.Conn, error) {
-	conn, err := r.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return &recordedConn{Conn: conn, s: r.s}, nil
-}
-
-type recordedConn struct {
-	net.Conn
-	s *server
-}
-
-func (c *recordedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	c.s.record(p[:n])
-	return n, err
-}
-
-func (c *recordedConn) Write(p []byte) (int, error) {
-	c.s.record(p)
-	return c.Conn.Write(p)
-}
-
 // testConfig gives a node its own home folder and the addresses of srv.
-func testConfig(t *testing.T, srv *server) config.Config {
+func testConfig(t *testing.T, srv *servertest.Server) config.Config {
 	home := t.TempDir()
 	return config.Config{
-		RelayAddr:   srv.relayAddr,
-		TrackerAddr: srv.trackerAddr,
+		RelayAddr:   srv.RelayAddr,
+		TrackerAddr: srv.TrackerAddr,
 		Home:        home,
 		Downloads:   filepath.Join(home, "Downloads"),
 	}
 }
 
-func newNode(t *testing.T, srv *server, configure ...func(*config.Config)) *Node {
+func newNode(t *testing.T, srv *servertest.Server, configure ...func(*config.Config)) *Node {
 	t.Helper()
 	cfg := testConfig(t, srv)
 	for _, f := range configure {
@@ -133,10 +59,12 @@ func openNode(t *testing.T, cfg config.Config) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := Open(cfg, id, s)
+	// loopback only, which needs no firewall permission
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := OpenOn(ln, cfg, id, s)
 	t.Cleanup(n.Close)
 	return n
 }
@@ -182,11 +110,11 @@ func share(t *testing.T, n *Node, path string) *chunk.Manifest {
 }
 
 // waitListed waits until the server lists want peers for fileHash.
-func waitListed(t *testing.T, srv *server, fileHash string, want int) {
+func waitListed(t *testing.T, srv *servertest.Server, fileHash string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		peers, err := tracker.Lookup(context.Background(), srv.trackerAddr, protocol.LookupID(fileHash))
+		peers, err := tracker.Lookup(context.Background(), srv.TrackerAddr, protocol.LookupID(fileHash))
 		if err == nil && len(peers) == want {
 			return
 		}
@@ -198,14 +126,14 @@ func waitListed(t *testing.T, srv *server, fileHash string, want int) {
 }
 
 // checkServerSawNothing fails if the file hash or the marker crossed srv.
-func checkServerSawNothing(t *testing.T, srv *server, fileHash string) {
+func checkServerSawNothing(t *testing.T, srv *servertest.Server, fileHash string) {
 	t.Helper()
-	if !srv.saw([]byte(protocol.LookupID(fileHash))) {
+	if !srv.Saw([]byte(protocol.LookupID(fileHash))) {
 		t.Fatal("the server didn't even see the lookup ID, so nothing was recorded")
 	}
 	raw, _ := hex.DecodeString(fileHash)
 	for _, needle := range [][]byte{[]byte(marker), []byte(fileHash), []byte(strings.ToUpper(fileHash)), raw} {
-		if srv.saw(needle) {
+		if srv.Saw(needle) {
 			t.Errorf("the server saw %q", needle)
 		}
 	}
@@ -244,7 +172,7 @@ func closedAddr(t *testing.T) string {
 }
 
 func TestShareAndFetchDirect(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	src := filepath.Join(t.TempDir(), "photo.jpg")
 	data := writeFile(t, src, 3*chunk.DefaultChunkSize+100)
@@ -284,7 +212,7 @@ func TestShareAndFetchDirect(t *testing.T) {
 }
 
 func TestFetchThroughRelay(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a := newNode(t, srv)
 	b := newNode(t, srv, func(c *config.Config) { c.ForceRelay = true })
 	src := filepath.Join(t.TempDir(), "notes.txt")
@@ -309,7 +237,7 @@ func TestFetchFallsBackToRelay(t *testing.T) {
 	directTimeout = time.Nanosecond // every direct attempt fails
 	t.Cleanup(func() { directTimeout = old })
 
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	src := filepath.Join(t.TempDir(), "notes.txt")
 	data := writeFile(t, src, 1000)
@@ -328,7 +256,7 @@ func TestFetchFallsBackToRelay(t *testing.T) {
 }
 
 func TestShareAndFetchFolder(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	root := filepath.Join(t.TempDir(), "holiday")
 	want := map[string][]byte{
@@ -372,7 +300,7 @@ func TestShareAndFetchFolder(t *testing.T) {
 }
 
 func TestFetchResumesAfterCancel(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	src := filepath.Join(t.TempDir(), "film.mp4")
 	data := writeFile(t, src, 40*chunk.DefaultChunkSize)
@@ -405,7 +333,7 @@ func TestFetchResumesAfterCancel(t *testing.T) {
 }
 
 func TestFetchReplacesFalseManifest(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	src := filepath.Join(t.TempDir(), "real.bin")
 	data := writeFile(t, src, 2*chunk.DefaultChunkSize)
@@ -441,7 +369,7 @@ func TestFetchReplacesFalseManifest(t *testing.T) {
 }
 
 func TestFetchReplacesUnusableManifest(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a, b := newNode(t, srv), newNode(t, srv)
 	src := filepath.Join(t.TempDir(), "real.bin")
 	data := writeFile(t, src, 2*chunk.DefaultChunkSize)
@@ -472,7 +400,7 @@ func TestFetchReplacesUnusableManifest(t *testing.T) {
 }
 
 func TestFetchWithNoSources(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	b := newNode(t, srv)
 	if _, err := b.Fetch(context.Background(), randomCode(), nil); !errors.Is(err, ErrNoSources) {
 		t.Errorf("got %v, want ErrNoSources", err)
@@ -507,7 +435,7 @@ func TestFetchWithoutServer(t *testing.T) {
 }
 
 func TestShareCanBeCancelled(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a := newNode(t, srv)
 	root := filepath.Join(t.TempDir(), "big")
 	writeFile(t, filepath.Join(root, "one.bin"), 300*1024)
@@ -524,7 +452,7 @@ func TestShareCanBeCancelled(t *testing.T) {
 }
 
 func TestFilesAndRemove(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a := newNode(t, srv)
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "notes.txt"), 100)
@@ -554,7 +482,7 @@ func TestFilesAndRemove(t *testing.T) {
 }
 
 func TestOpenSharesStoredFiles(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	cfg := testConfig(t, srv)
 	a := openNode(t, cfg)
 	src := filepath.Join(t.TempDir(), "notes.txt")
@@ -585,7 +513,7 @@ func TestOpenSharesStoredFiles(t *testing.T) {
 }
 
 func TestStatus(t *testing.T) {
-	srv := startServer(t)
+	srv := servertest.Start(t)
 	a := newNode(t, srv)
 	deadline := time.Now().Add(5 * time.Second)
 	for !a.Status().Online {

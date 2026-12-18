@@ -22,7 +22,8 @@ var (
 	maxRetry   = time.Minute
 )
 
-// State says whether this client is listed with the tracker.
+// State says whether this client is listed with the tracker. Until the
+// first attempt ends, it is neither Online nor has an Err.
 type State struct {
 	Online  bool
 	Address string // this client's address, as the tracker sees it
@@ -58,7 +59,6 @@ func Start(addr string, id *identity.Identity, port int, incoming func(token, lo
 		lan:      LANIPs(),
 		incoming: incoming,
 		files:    make(map[string]bool),
-		state:    State{Err: errors.New("connecting")},
 		changed:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		stopped:  make(chan struct{}),

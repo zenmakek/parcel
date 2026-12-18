@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/zenmakek/parcel/client/config"
@@ -31,9 +32,6 @@ var (
 	// ErrServerUnreachable means the Parcel server can't be reached.
 	ErrServerUnreachable = tracker.ErrUnreachable
 )
-
-// listen opens the port peers connect to. Tests replace it.
-var listen = p2p.Listen
 
 // Node is a running Parcel client. It is safe for concurrent use.
 type Node struct {
@@ -90,16 +88,21 @@ type Status struct {
 // with the server, reconnecting whenever the server can't be reached.
 // Chunks that belong to no file are deleted first. Call Close when done.
 func Open(cfg config.Config, id *identity.Identity, s *store.Store) (*Node, error) {
+	ln, err := p2p.Listen(cfg.P2PPort)
+	if err != nil {
+		return nil, err
+	}
+	return OpenOn(ln, cfg, id, s), nil
+}
+
+// OpenOn is Open with the listener for peers given. The node closes it.
+func OpenOn(ln net.Listener, cfg config.Config, id *identity.Identity, s *store.Store) *Node {
 	if removed, err := s.RemoveOrphans(); err != nil {
 		logx.Printf("[node] failed to clean the store: %v", err)
 	} else if removed > 0 {
 		logx.Printf("[node] deleted %d chunks that belong to no file", removed)
 	}
 
-	ln, err := listen(cfg.P2PPort)
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:    cfg,
@@ -114,7 +117,7 @@ func Open(cfg config.Config, id *identity.Identity, s *store.Store) (*Node, erro
 	for _, m := range s.ListComplete() {
 		n.tracker.Announce(protocol.LookupID(m.FileHash))
 	}
-	return n, nil
+	return n
 }
 
 // Close stops the node: the server stops listing its files and every peer
@@ -208,7 +211,7 @@ func (n *Node) bind(ctx context.Context) (context.Context, context.CancelFunc) {
 func fileOf(m *chunk.Manifest, have int64, complete bool) File {
 	return File{
 		Code:     m.FileHash,
-		Name:     displayName(m),
+		Name:     DisplayName(m),
 		Folder:   m.IsArchive,
 		Size:     m.TotalSize,
 		Have:     have,
@@ -216,8 +219,8 @@ func fileOf(m *chunk.Manifest, have int64, complete bool) File {
 	}
 }
 
-// displayName is a file's name, or for a shared folder the folder's.
-func displayName(m *chunk.Manifest) string {
+// DisplayName is a shared file's name, or for a folder the folder's.
+func DisplayName(m *chunk.Manifest) string {
 	if m.IsArchive {
 		return strings.TrimSuffix(m.Filename, ".tar.gz")
 	}

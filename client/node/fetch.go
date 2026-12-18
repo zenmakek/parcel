@@ -348,7 +348,7 @@ func (f *fetch) save() (string, error) {
 	if err := f.assemble(tmp.Name()); err != nil {
 		return "", err
 	}
-	folder, err := transfer.MkdirUnique(dir, displayName(m))
+	folder, err := transfer.MkdirUnique(dir, DisplayName(m))
 	if err != nil {
 		return "", err
 	}
@@ -396,7 +396,7 @@ func (f *fetch) emit(p Progress) {
 		return
 	}
 	if m := f.manifest; m != nil {
-		p.Name, p.Folder, p.TotalBytes = displayName(m), m.IsArchive, m.TotalSize
+		p.Name, p.Folder, p.TotalBytes = DisplayName(m), m.IsArchive, m.TotalSize
 	}
 	f.report(p)
 }
