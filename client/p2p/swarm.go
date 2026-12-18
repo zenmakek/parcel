@@ -1,261 +1,321 @@
 package p2p
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
-	"github.com/zenmakek/parcel/client/identity"
 	"github.com/zenmakek/parcel/client/logx"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/shared/chunk"
 	"github.com/zenmakek/parcel/shared/hash"
-	"github.com/zenmakek/parcel/shared/protocol"
 )
 
-const (
-	maxConcurrentChunks = 4
-	chunkRequestTimeout = 30 * time.Second
+// pipelineDepth is how many chunk requests each peer has in flight, so a
+// distant peer is not idle while a request crosses the network.
+const pipelineDepth = 8
+
+var (
+	// ErrNoPeers means every peer failed and no more are coming.
+	ErrNoPeers = errors.New("no peers left to download from")
+	// errStore means a chunk could not be saved, which no peer can fix.
+	errStore = errors.New("failed to save chunk")
 )
 
-// errRefused means the peer answered but could not serve the request.
-var errRefused = errors.New("peer refused request")
+// Progress describes a download.
+type Progress struct {
+	Chunks, TotalChunks int
+	Bytes, TotalBytes   int64
+	Peers, Relayed      int
+}
 
-// Swarm manages connections to multiple peers and
-// downloads chunks from them in parallel.
+// Swarm downloads the chunks of one file from any number of peers.
 type Swarm struct {
 	manifest *chunk.Manifest
 	store    *store.Store
-	id       *identity.Identity
-	peers    []*PeerConn
+
+	// set up by each Download
+	work     chan int         // chunks nobody is fetching
+	finished chan struct{}    // closed once every chunk is stored
+	same     map[string][]int // chunk hash → every index with that content
+	report   func(Progress)
+
 	mu       sync.Mutex
+	progress Progress
+	left     int // distinct chunks not yet stored
+	reportMu sync.Mutex
 }
 
-// NewSwarm creates a Swarm for downloading a file.
-func NewSwarm(m *chunk.Manifest, s *store.Store, id *identity.Identity) *Swarm {
-	return &Swarm{
-		manifest: m,
-		store:    s,
-		id:       id,
-	}
+// NewSwarm prepares a download of m into s.
+func NewSwarm(m *chunk.Manifest, s *store.Store) *Swarm {
+	return &Swarm{manifest: m, store: s}
 }
 
-// AddPeer adds an authenticated peer connection to the swarm.
-func (sw *Swarm) AddPeer(pc *PeerConn) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	sw.peers = append(sw.peers, pc)
-	logx.Printf("[swarm] added peer %s (%d total)", hash.Short(pc.RemotePeerID), len(sw.peers))
-}
-
-// Download fetches all missing chunks from available peers in parallel.
-// Returns when all chunks are downloaded and verified.
-func (sw *Swarm) Download() error {
+// Download fetches every missing chunk from the peers that arrive on
+// peers, which may come and go while it runs. Each peer keeps several
+// requests in flight and takes new chunks from a shared queue, so fast
+// peers do more; a failed peer's chunks go back in the queue. report, if
+// not nil, is called after every chunk and change of peers.
+//
+// Download closes every peer it receives. It returns nil once all chunks
+// are stored, ErrNoPeers when peers is closed and every peer has failed,
+// or ctx's error when cancelled. Stored chunks stay in the store, so a
+// later call resumes. After it returns it reads no more from peers, so
+// the sender must stop, for example on a context the caller cancels.
+func (sw *Swarm) Download(ctx context.Context, peers <-chan *PeerConn, report func(Progress)) error {
 	if err := sw.manifest.Validate(); err != nil {
 		return err
 	}
+	sw.prepare(report)
+	sw.emit()
 
-	have := sw.store.HaveChunks(sw.manifest)
-	missing := sw.manifest.MissingChunks(have)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	if len(missing) == 0 {
-		logx.Printf("[swarm] all chunks already present")
-		return nil
-	}
+	exits := make(chan error)
+	active := 0
+	finished, done := sw.finished, ctx.Done()
+	var lastErr error
 
-	logx.Printf("[swarm] downloading %d chunks", len(missing))
-
-	// semaphore limits concurrent chunk requests
-	sem := make(chan struct{}, maxConcurrentChunks)
-	errCh := make(chan error, len(missing))
-	var wg sync.WaitGroup
-
-	for _, idx := range missing {
-		wg.Add(1)
-		go func(chunkIndex int) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			if err := sw.fetchChunkWithRetry(chunkIndex); err != nil {
-				errCh <- fmt.Errorf("chunk %d failed: %w", chunkIndex, err)
+	for {
+		if active == 0 {
+			switch {
+			case sw.isFinished():
+				logx.Printf("[swarm] all %d chunks of %s stored", sw.manifest.ChunkCount, hash.Short(sw.manifest.FileHash))
+				return nil
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case peers == nil:
+				if lastErr == nil {
+					return ErrNoPeers
+				}
+				return fmt.Errorf("%w (last error: %v)", ErrNoPeers, lastErr)
 			}
-		}(idx)
+		}
+
+		select {
+		case pc, ok := <-peers:
+			if !ok {
+				peers = nil
+				continue
+			}
+			if sw.isFinished() || ctx.Err() != nil {
+				pc.Close()
+				continue
+			}
+			active++
+			sw.peerJoined(pc)
+			go func() { exits <- sw.runPeer(ctx, pc) }()
+
+		case err := <-exits:
+			active--
+			if errors.Is(err, errStore) {
+				cancel() // every other peer stops too
+				for ; active > 0; active-- {
+					<-exits
+				}
+				return err
+			}
+			if err != nil {
+				logx.Printf("[swarm] %v", err)
+				lastErr = err
+			}
+
+		case <-finished:
+			finished = nil // workers stop by themselves; wait for them
+
+		case <-done:
+			done = nil // closing the connections stops the workers
+		}
+	}
+}
+
+// prepare queues one index for each distinct chunk not yet in the store.
+func (sw *Swarm) prepare(report func(Progress)) {
+	m := sw.manifest
+	have := sw.store.HaveChunks(m)
+
+	sw.same = make(map[string][]int)
+	for i, h := range m.ChunkHashes {
+		sw.same[h] = append(sw.same[h], i)
 	}
 
-	wg.Wait()
-	close(errCh)
-
-	for err := range errCh {
-		if err != nil {
-			return err
+	var queue []int
+	p := Progress{TotalChunks: m.ChunkCount, TotalBytes: m.TotalSize}
+	for i, h := range m.ChunkHashes {
+		if have[i] {
+			p.Chunks++
+			p.Bytes += int64(m.ChunkLen(i))
+		} else if sw.same[h][0] == i {
+			queue = append(queue, i)
 		}
 	}
 
-	logx.Printf("[swarm] all %d chunks downloaded", len(missing))
+	sw.work = make(chan int, len(queue))
+	for _, i := range queue {
+		sw.work <- i
+	}
+	sw.finished = make(chan struct{})
+	if len(queue) == 0 {
+		close(sw.finished)
+	}
+
+	sw.mu.Lock()
+	sw.progress = p
+	sw.left = len(queue)
+	sw.report = report
+	sw.mu.Unlock()
+	logx.Printf("[swarm] %s: %d of %d chunks to fetch", hash.Short(m.FileHash), len(queue), m.ChunkCount)
+}
+
+// runPeer fetches chunks from one peer until there are none left or the
+// peer fails. Requests go out ahead of the replies, which arrive in order,
+// and a chunk frees its request slot before it is saved, so the peer can
+// read the next chunk from its disk meanwhile.
+func (sw *Swarm) runPeer(ctx context.Context, pc *PeerConn) error {
+	defer sw.peerLeft(pc)
+	defer pc.Close()
+	stopClosing := context.AfterFunc(ctx, pc.Close)
+	defer stopClosing()
+
+	slots := make(chan struct{}, pipelineDepth)
+	inflight := make(chan int, pipelineDepth)
+	stop := make(chan struct{})
+	go sw.sendRequests(ctx, pc, slots, inflight, stop)
+
+	for index := range inflight {
+		data, err := sw.fetch(pc, index)
+		if err == nil {
+			<-slots
+			err = sw.save(index, data)
+		}
+		if err != nil {
+			// hand back this chunk and every request still outstanding
+			sw.giveBack(index)
+			close(stop)
+			pc.Close()
+			for index := range inflight {
+				sw.giveBack(index)
+			}
+			if errors.Is(err, errStore) {
+				return err
+			}
+			return fmt.Errorf("peer %s: %w", hash.Short(pc.RemotePeerID), err)
+		}
+	}
 	return nil
 }
 
-// fetchChunkWithRetry tries peers until one delivers the chunk.
-// Every failure rules out a peer, so the loop always ends.
-func (sw *Swarm) fetchChunkWithRetry(chunkIndex int) error {
-	refused := make(map[*PeerConn]bool)
-	lastErr := errors.New("no peers connected")
-
+// sendRequests keeps up to pipelineDepth requests outstanding. Closing
+// inflight tells runPeer no more replies are coming.
+func (sw *Swarm) sendRequests(ctx context.Context, pc *PeerConn, slots chan struct{}, inflight chan<- int, stop <-chan struct{}) {
+	defer close(inflight)
 	for {
-		peer := sw.selectPeer(chunkIndex, refused)
-		if peer == nil {
-			return fmt.Errorf("no peers left to try: %w", lastErr)
+		select {
+		case slots <- struct{}{}:
+		case <-stop:
+			return
+		case <-sw.finished:
+			return
+		case <-ctx.Done():
+			return
 		}
 
-		c, err := sw.fetchChunk(peer, chunkIndex)
-		if err != nil {
-			logx.Printf("[swarm] chunk %d failed from peer %s: %v",
-				chunkIndex, hash.Short(peer.RemotePeerID), err)
-			lastErr = err
-			if errors.Is(err, errRefused) {
-				refused[peer] = true // still usable for other chunks
-			} else {
-				sw.dropPeer(peer)
-			}
-			continue
+		var index int
+		select {
+		case index = <-sw.work:
+		case <-stop:
+			return
+		case <-sw.finished:
+			return
+		case <-ctx.Done():
+			return
 		}
 
-		if err := sw.store.WriteChunk(c); err != nil {
-			return fmt.Errorf("failed to store chunk: %w", err)
+		inflight <- index // never blocks: slots allow at most pipelineDepth
+		if err := pc.RequestChunk(index); err != nil {
+			pc.Close() // runPeer then fails and hands the chunks back
+			return
 		}
-		return nil
 	}
 }
 
-// fetchChunk requests and verifies a single chunk from a peer.
-func (sw *Swarm) fetchChunk(peer *PeerConn, chunkIndex int) (*chunk.Chunk, error) {
-	peer.mu.Lock()
-	defer peer.mu.Unlock()
-
-	err := peer.conn.SetDeadline(time.Now().Add(chunkRequestTimeout))
+// fetch reads the reply for one chunk and checks it against the manifest.
+func (sw *Swarm) fetch(pc *PeerConn, index int) ([]byte, error) {
+	data, err := pc.ReadChunk(index, sw.manifest.ChunkLen(index))
 	if err != nil {
-		return nil, fmt.Errorf("failed to set request deadline: %w", err)
+		return nil, err
 	}
+	if err := sw.manifest.VerifyChunk(index, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
 
-	err = peer.Send(protocol.PacketChunkRequest, protocol.ChunkRequestPayload{
-		FileHash:   sw.manifest.FileHash,
-		ChunkIndex: chunkIndex,
-	})
+// save stores a checked chunk and counts it.
+func (sw *Swarm) save(index int, data []byte) error {
+	chunkHash := sw.manifest.ChunkHashes[index]
+	err := sw.store.WriteChunk(&chunk.Chunk{Index: index, Hash: chunkHash, Data: data, Size: len(data)})
 	if err != nil {
-		return nil, fmt.Errorf("failed to send chunk request: %w", err)
+		return fmt.Errorf("%w: %v", errStore, err)
 	}
 
-	packet, err := peer.Receive()
-	if err != nil {
-		return nil, fmt.Errorf("failed to receive chunk response: %w", err)
-	}
-
-	if packet.Type == protocol.PacketTransferError {
-		var refusal protocol.TransferErrorPayload
-		if err := protocol.DecodePayload(packet.Payload, &refusal); err != nil {
-			return nil, fmt.Errorf("failed to decode refusal: %w", err)
-		}
-		return nil, fmt.Errorf("%w: %q", errRefused, refusal.Message)
-	}
-
-	if packet.Type != protocol.PacketChunkResponse {
-		return nil, fmt.Errorf("expected CHUNK_RESPONSE got %s", packet.Type)
-	}
-
-	var resp protocol.ChunkResponsePayload
-	if err := protocol.DecodePayload(packet.Payload, &resp); err != nil {
-		return nil, fmt.Errorf("failed to decode chunk response: %w", err)
-	}
-
-	if resp.FileHash != sw.manifest.FileHash || resp.ChunkIndex != chunkIndex {
-		return nil, fmt.Errorf("wrong chunk: expected %d got %d of file %q",
-			chunkIndex, resp.ChunkIndex, hash.Short(resp.FileHash))
-	}
-
-	actual := hash.HashBytes(resp.Data)
-	expected := sw.manifest.ChunkHashes[chunkIndex]
-	if actual != expected {
-		peer.Send(protocol.PacketChunkVerifyFail, protocol.ChunkVerifyFailPayload{
-			FileHash:   sw.manifest.FileHash,
-			ChunkIndex: chunkIndex,
-			Expected:   expected,
-			Got:        actual,
-		})
-		return nil, fmt.Errorf("chunk %d hash mismatch", chunkIndex)
-	}
-
-	return &chunk.Chunk{
-		Index: chunkIndex,
-		Hash:  actual,
-		Data:  resp.Data,
-		Size:  len(resp.Data),
-	}, nil
-}
-
-// selectPeer spreads chunks across the peers that have not refused this one.
-func (sw *Swarm) selectPeer(chunkIndex int, refused map[*PeerConn]bool) *PeerConn {
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
-
-	var usable []*PeerConn
-	for _, pc := range sw.peers {
-		if !refused[pc] {
-			usable = append(usable, pc)
-		}
+	n := len(sw.same[chunkHash])
+	sw.progress.Chunks += n
+	sw.progress.Bytes += int64(n) * int64(len(data))
+	sw.left--
+	if sw.left == 0 {
+		close(sw.finished)
 	}
-	if len(usable) == 0 {
-		return nil
-	}
-	return usable[chunkIndex%len(usable)]
+	sw.mu.Unlock()
+	sw.emit()
+	return nil
 }
 
-// dropPeer closes a peer after a timeout or bad reply. Later replies on
-// that connection may belong to older requests, so it cannot be reused.
-func (sw *Swarm) dropPeer(peer *PeerConn) {
+func (sw *Swarm) giveBack(index int) {
+	sw.work <- index // has room: each chunk is in the queue or with one peer
+}
+
+func (sw *Swarm) isFinished() bool {
+	select {
+	case <-sw.finished:
+		return true
+	default:
+		return false
+	}
+}
+
+func (sw *Swarm) peerJoined(pc *PeerConn) {
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	for i, pc := range sw.peers {
-		if pc == peer {
-			sw.peers = append(sw.peers[:i], sw.peers[i+1:]...)
-			break
-		}
+	sw.progress.Peers++
+	if pc.Relayed {
+		sw.progress.Relayed++
 	}
-	peer.Close()
+	sw.mu.Unlock()
+	logx.Printf("[swarm] downloading from %s (relayed: %v)", hash.Short(pc.RemotePeerID), pc.Relayed)
+	sw.emit()
 }
 
-// ConnectToPeers dials all peers from a peer list and adds
-// successful connections to the swarm.
-func (sw *Swarm) ConnectToPeers(peers []protocol.PeerInfo) {
-	var wg sync.WaitGroup
-	for _, p := range peers {
-		wg.Add(1)
-		go func(info protocol.PeerInfo) {
-			defer wg.Done()
-			pc, err := Connect(info.Address, sw.id)
-			if err != nil {
-				logx.Printf("[swarm] failed to connect to peer %s: %v", hash.Short(info.PeerID), err)
-				return
-			}
-			sw.AddPeer(pc)
-		}(p)
-	}
-	wg.Wait()
-}
-
-// Close closes all peer connections in the swarm.
-func (sw *Swarm) Close() {
+func (sw *Swarm) peerLeft(pc *PeerConn) {
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	for _, pc := range sw.peers {
-		pc.Close()
+	sw.progress.Peers--
+	if pc.Relayed {
+		sw.progress.Relayed--
 	}
-	sw.peers = nil
+	sw.mu.Unlock()
+	sw.emit()
 }
 
-// Progress returns downloaded vs total chunk counts.
-func (sw *Swarm) Progress() (int, int) {
-	have := sw.store.HaveChunks(sw.manifest)
-	return len(have), sw.manifest.ChunkCount
+// emit reports the current progress, one call at a time.
+func (sw *Swarm) emit() {
+	sw.reportMu.Lock()
+	defer sw.reportMu.Unlock()
+	sw.mu.Lock()
+	p, report := sw.progress, sw.report
+	sw.mu.Unlock()
+	if report != nil {
+		report(p)
+	}
 }

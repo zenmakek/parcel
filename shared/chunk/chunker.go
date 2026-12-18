@@ -12,6 +12,21 @@ import (
 
 const DefaultChunkSize = 256 * 1024 // 256KB
 
+// preferredMaxChunks is how many chunks SizeFor aims to stay under, so a
+// manifest stays a few megabytes.
+const preferredMaxChunks = 65536
+
+// SizeFor picks a chunk size for a file of total bytes: the default,
+// doubled while the file would need more than 65,536 chunks, up to
+// MaxChunkSize. Files over 256 GB therefore have more chunks.
+func SizeFor(total int64) int {
+	size := DefaultChunkSize
+	for size < MaxChunkSize && total > int64(size)*preferredMaxChunks {
+		size *= 2
+	}
+	return size
+}
+
 type Chunk struct {
 	Index int
 	Hash  string

@@ -40,15 +40,6 @@ func Init(dir string) (io.Closer, error) {
 	return &logFile{file: f}, nil
 }
 
-// DefaultDir returns ~/.parcel/logs.
-func DefaultDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %w", err)
-	}
-	return filepath.Join(home, ".parcel", "logs"), nil
-}
-
 // Printf writes one timestamped line to the log.
 func Printf(format string, args ...any) {
 	logger.Printf(format, args...)

@@ -31,17 +31,7 @@ type Store struct {
 	diskMu    sync.RWMutex // Windows cannot open a chunk while it is being renamed
 }
 
-// New creates or opens a Store at the default location.
-func New() (*Store, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get home directory: %w", err)
-	}
-	return NewAt(filepath.Join(home, ".parcel", "store"))
-}
-
-// NewAt creates or opens a Store at a specific path.
-// Used in tests to avoid polluting the real store.
+// NewAt creates or opens a Store at root.
 func NewAt(root string) (*Store, error) {
 	chunksDir := filepath.Join(root, "chunks")
 	if err := os.MkdirAll(chunksDir, 0755); err != nil {
@@ -168,6 +158,13 @@ func (s *Store) GetManifest(fileHash string) (*chunk.Manifest, bool) {
 	return s.index.GetManifest(fileHash)
 }
 
+// FindComplete returns the manifest of a complete file by its lookup ID.
+func (s *Store) FindComplete(lookupID string) (*chunk.Manifest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.index.FindComplete(lookupID)
+}
+
 // MarkComplete records that every chunk of a file is on disk.
 func (s *Store) MarkComplete(fileHash string) error {
 	m, ok := s.GetManifest(fileHash)
@@ -238,6 +235,34 @@ func (s *Store) DeleteChunks(m *chunk.Manifest) error {
 
 	s.index.RemoveManifest(m.FileHash)
 	return s.index.Save(s.indexPath)
+}
+
+// RemoveOrphans deletes chunks that no file in the index uses, such as
+// those of a share that was cancelled. A share adds its file to the index
+// only at the end, so call this before any share starts. It returns how
+// many chunks it removed.
+func (s *Store) RemoveOrphans() (int, error) {
+	s.mu.RLock()
+	used := s.index.ChunksReferencedByOthers("")
+	s.mu.RUnlock()
+
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read store directory: %w", err)
+	}
+	s.diskMu.Lock()
+	defer s.diskMu.Unlock()
+	removed := 0
+	for _, e := range entries {
+		chunkHash, ok := strings.CutSuffix(e.Name(), chunkExt)
+		if !ok || e.IsDir() || used[chunkHash] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.root, e.Name())); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 // StoreSize returns the total bytes used by all chunks on disk.

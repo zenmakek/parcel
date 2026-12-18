@@ -3,31 +3,46 @@ package chunk
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/zenmakek/parcel/shared/hash"
 )
 
-// AssembleFile writes a file to destPath, loading one chunk at a time
-// through read. Data goes to destPath+".part" first and is renamed only
-// once the whole file matches the manifest.
+// ErrWrongFile means every chunk matched the manifest but the whole file
+// did not match its hash, so the manifest itself was false.
+var ErrWrongFile = errors.New("assembled file does not match its hash")
+
+// readAhead is how many chunks AssembleFile loads at once. Reading several
+// files in parallel hides slow first reads, such as virus scans.
+const readAhead = 8
+
+// AssembleFile writes a file to destPath, loading chunks through read, which
+// must be safe for concurrent use. Data goes to a hidden temp file beside
+// destPath and is renamed only once the whole file matches the manifest.
+// The rename replaces destPath, so callers claim a free name first.
 func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, error)) (err error) {
-	partPath := destPath + ".part"
-	out, err := os.Create(partPath)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".parcel-*.part")
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
 	defer func() {
 		if err != nil {
 			out.Close() // harmless if already closed
-			os.Remove(partPath)
+			os.Remove(out.Name())
 		}
 	}()
 
+	chunks, stop := loadInOrder(m.ChunkCount, read)
+	defer stop()
+
 	fileHash := sha256.New()
 	for i := 0; i < m.ChunkCount; i++ {
-		c, err := read(i)
+		l := <-<-chunks
+		c, err := l.chunk, l.err
 		if err != nil {
 			return fmt.Errorf("failed to load chunk %d: %w", i, err)
 		}
@@ -41,15 +56,52 @@ func AssembleFile(m *Manifest, destPath string, read func(index int) (*Chunk, er
 	}
 
 	if hex.EncodeToString(fileHash.Sum(nil)) != m.FileHash {
-		return fmt.Errorf("assembled file hash mismatch, expected %s", hash.Short(m.FileHash))
+		return fmt.Errorf("%w, expected %s", ErrWrongFile, hash.Short(m.FileHash))
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("failed to finish output file: %w", err)
 	}
-	if err := os.Rename(partPath, destPath); err != nil {
+	if err := os.Rename(out.Name(), destPath); err != nil {
 		return fmt.Errorf("failed to move finished file into place: %w", err)
 	}
 	return nil
+}
+
+type loaded struct {
+	chunk *Chunk
+	err   error
+}
+
+// loadInOrder starts loading chunks 0 to n-1, readAhead at a time, and
+// hands back one channel per chunk in order. stop ends it early and waits
+// for reads already started, so none outlive the caller.
+func loadInOrder(n int, read func(int) (*Chunk, error)) (<-chan chan loaded, func()) {
+	queue := make(chan chan loaded, readAhead)
+	done := make(chan struct{})
+	var reads sync.WaitGroup
+	reads.Add(1)
+	go func() {
+		defer reads.Done()
+		defer close(queue)
+		for i := 0; i < n; i++ {
+			result := make(chan loaded, 1)
+			select {
+			case queue <- result:
+			case <-done:
+				return
+			}
+			reads.Add(1)
+			go func() {
+				defer reads.Done()
+				c, err := read(i)
+				result <- loaded{c, err}
+			}()
+		}
+	}()
+	return queue, func() {
+		close(done)
+		reads.Wait()
+	}
 }
 
 // Assembler collects chunks in memory and writes the file when complete.

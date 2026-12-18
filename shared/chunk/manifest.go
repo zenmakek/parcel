@@ -112,6 +112,15 @@ func (m *Manifest) VerifyChunk(index int, data []byte) error {
 	return nil
 }
 
+// ChunkLen returns the size of chunk i: ChunkSize, except for a shorter
+// last chunk. Call it only on a validated manifest.
+func (m *Manifest) ChunkLen(i int) int {
+	if i == m.ChunkCount-1 {
+		return int(m.TotalSize - int64(i)*int64(m.ChunkSize))
+	}
+	return m.ChunkSize
+}
+
 // MissingChunks returns the indices of chunks not present in the provided set.
 // Used during resume — tells the receiver which chunks still need fetching.
 func (m *Manifest) MissingChunks(have map[int]bool) []int {

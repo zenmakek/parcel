@@ -1,37 +1,44 @@
 #!/bin/bash
-set -e
+# Builds parcel-server, copies it to your server with scp and installs it
+# there with install-server.sh, which puts the previous version back if the
+# new one doesn't stay up. See docs/deployment.md.
+#
+# Usage: VPS_IP=1.2.3.4 ./scripts/deploy.sh
+set -euo pipefail
 
 VPS_USER="${VPS_USER:-root}"
-VPS_IP="${VPS_IP}"
+VPS_IP="${VPS_IP:-}"
 VPS_PORT="${VPS_PORT:-22}"
-DEPLOY_DIR="/opt/parcel"
 
 if [ -z "$VPS_IP" ]; then
-    echo "[error] VPS_IP is not set"
-    echo "Usage: VPS_IP=1.2.3.4 ./scripts/deploy.sh"
+    echo "Usage: VPS_IP=1.2.3.4 ./scripts/deploy.sh" >&2
+    echo "Optional: VPS_USER (default root), VPS_PORT (default 22)" >&2
     exit 1
 fi
 
-echo "[deploy] building relay server for Linux amd64..."
-GOOS=linux GOARCH=amd64 go build -o bin/parcel-server-linux ./server/main.go
+cd "$(dirname "$0")/.."
+version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
 
-echo "[deploy] uploading binary..."
-ssh -p "$VPS_PORT" "$VPS_USER@$VPS_IP" "mkdir -p $DEPLOY_DIR"
-rsync -avz -e "ssh -p $VPS_PORT" bin/parcel-server-linux "$VPS_USER@$VPS_IP:$DEPLOY_DIR/parcel-server"
+echo "[deploy] building parcel-server $version for linux/amd64"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -ldflags "-s -w -X main.version=$version" -o "$stage/parcel-server" ./server
 
-echo "[deploy] uploading systemd service..."
-rsync -avz -e "ssh -p $VPS_PORT" scripts/parcel-relay.service "$VPS_USER@$VPS_IP:/etc/systemd/system/parcel-relay.service"
+# Windows checkouts can have CRLF line endings, which bash on the server rejects
+tr -d '\r' < scripts/install-server.sh > "$stage/install-server.sh"
+tr -d '\r' < scripts/parcel-relay.service > "$stage/parcel-relay.service"
 
-echo "[deploy] restarting service..."
-ssh -p "$VPS_PORT" "$VPS_USER@$VPS_IP" "
-    chmod +x $DEPLOY_DIR/parcel-server
-    systemctl daemon-reload
-    systemctl enable parcel-relay
-    systemctl restart parcel-relay
-    ufw allow 8080/tcp
-    ufw allow 9090/tcp
-    ufw allow 3478/tcp
-    ufw reload
-"
+target="$VPS_USER@$VPS_IP"
+remote="parcel-deploy-$(date +%s)"
+echo "[deploy] copying to $target"
+scp -q -P "$VPS_PORT" -r "$stage" "$target:$remote"
 
-echo "[deploy] done. relay+tracker+stun running at $VPS_IP"
+echo "[deploy] installing"
+if ssh -t -p "$VPS_PORT" "$target" \
+    "bash $remote/install-server.sh $remote/parcel-server $remote/parcel-relay.service; s=\$?; rm -rf $remote; exit \$s"; then
+    echo "[deploy] done: parcel-server $version is running on $VPS_IP"
+else
+    echo "[deploy] failed. The server's output above says whether the previous version was restored." >&2
+    exit 1
+fi

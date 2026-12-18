@@ -1,234 +1,234 @@
 package tui
 
 import (
-	"fmt"
-	"net"
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/zenmakek/parcel/client/archive"
-	"github.com/zenmakek/parcel/client/transfer"
-	"github.com/zenmakek/parcel/shared/hash"
+	"github.com/zenmakek/parcel/client/node"
+	"github.com/zenmakek/parcel/shared/chunk"
 )
 
 type sendState int
 
 const (
-	sendStateInput sendState = iota
-	sendStateConfirm
-	sendStateHashing
-	sendStateWaitingReceiver
-	sendStateTransferring
-	sendStateDone
-	sendStateError
+	sendInput sendState = iota
+	sendReading
+	sendShared
+	sendFailed
 )
 
+// SendModel shares a file or folder and shows its code.
 type SendModel struct {
-	relayAddr string
+	node     *node.Node
 	state    sendState
 	input    textinput.Model
-	meta     *transfer.Metadata
-	fileHash string
-	errorMsg string
-	bytesSent int64
-	confirm  string
+	note     string // under the input, such as why nothing was shared
+	job      *job
+	progress node.Progress
+	manifest *chunk.Manifest
+	copied   string // what happened when c was pressed
+	err      string
+	online   bool // whether others can find shared files now
 }
 
-type hashDoneMsg struct {
-	fileHash string
-	err      error
-}
+// writeClipboard copies text. Tests replace it.
+var writeClipboard = clipboard.WriteAll
 
-type sendDoneMsg struct {
-	bytes int64
-	err   error
-}
-
-func NewSendModel(relayAddr string) SendModel {
+func NewSendModel(n *node.Node) SendModel {
 	ti := textinput.New()
-	ti.Placeholder = "/path/to/file or folder"
+	ti.Placeholder = "drag a file or folder here, or type its path"
 	ti.Focus()
-	ti.Width = 40
-	ti.CharLimit = 256
-	return SendModel{relayAddr: relayAddr, state: sendStateInput, input: ti}
+	ti.Width = 60
+	ti.CharLimit = 4096
+	return SendModel{node: n, input: ti}
 }
 
-func (m SendModel) Init() tea.Cmd { return textinput.Blink }
-
-func (m SendModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m SendModel) Update(msg tea.Msg) (SendModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "ctrl+c":
-			return m, tea.Quit
-		case "esc":
-			return m, navigateTo(screenHome)
-		case "enter":
-			switch m.state {
-			case sendStateInput:
-				path := strings.TrimSpace(m.input.Value())
-				if err := transfer.ValidatePath(path); err != nil {
-					m.errorMsg = err.Error()
-					m.state = sendStateError
-					return m, nil
-				}
-				meta, err := transfer.Inspect(path)
-				if err != nil {
-					m.errorMsg = err.Error()
-					m.state = sendStateError
-					return m, nil
-				}
-				m.meta = meta
-				m.state = sendStateConfirm
-				return m, nil
-
-			case sendStateConfirm:
-				if m.confirm == "y" || m.confirm == "Y" {
-					m.state = sendStateHashing
-					return m, m.hashFile()
-				}
-				return m, navigateTo(screenHome)
-
-			case sendStateError, sendStateDone:
-				return m, navigateTo(screenHome)
-			}
-
-		default:
-			if m.state == sendStateConfirm {
-				if msg.String() == "backspace" && len(m.confirm) > 0 {
-					m.confirm = m.confirm[:len(m.confirm)-1]
-				} else if len(msg.String()) == 1 {
-					m.confirm = msg.String()
-				}
-				return m, nil
-			}
+		return m.handleKey(msg)
+	case progressMsg:
+		if msg.job == m.job {
+			m.progress = msg.p
+			return m, m.job.next()
 		}
-
-	case hashDoneMsg:
-		if msg.err != nil {
-			m.errorMsg = msg.err.Error()
-			m.state = sendStateError
+		return m, nil
+	case doneMsg:
+		if msg.job != m.job {
 			return m, nil
 		}
-		m.fileHash = msg.fileHash
-		m.state = sendStateWaitingReceiver
-		return m, m.startSeed()
-
-	case sendDoneMsg:
+		m.job = nil
 		if msg.err != nil {
-			m.errorMsg = msg.err.Error()
-			m.state = sendStateError
-			return m, nil
+			m.state, m.err = sendFailed, describe(msg.err)
+		} else {
+			m.state, m.manifest = sendShared, msg.result.(*chunk.Manifest)
 		}
-		m.bytesSent = msg.bytes
-		m.state = sendStateDone
 		return m, nil
 	}
-
-	var cmd tea.Cmd
-	if m.state == sendStateInput {
+	if m.state == sendInput {
+		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
+		return m, cmd
 	}
+	return m, nil
+}
+
+func (m SendModel) handleKey(k tea.KeyMsg) (SendModel, tea.Cmd) {
+	switch m.state {
+	case sendInput:
+		switch k.Type {
+		case tea.KeyEsc:
+			return m, navigateTo(screenHome)
+		case tea.KeyEnter:
+			return m.share(cleanPath(m.input.Value()))
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(k)
+		return m, cmd
+
+	case sendReading:
+		if k.Type == tea.KeyEsc {
+			m.stop()
+			m.state, m.note = sendInput, "Stopped. Nothing was shared."
+		}
+
+	case sendShared:
+		switch {
+		case k.Type == tea.KeyEnter, k.Type == tea.KeyEsc:
+			return m, navigateTo(screenHome)
+		case k.String() == "c":
+			m.copied = copyCode(m.manifest.FileHash)
+		}
+
+	case sendFailed:
+		switch k.Type {
+		case tea.KeyEnter:
+			m.state, m.note = sendInput, ""
+		case tea.KeyEsc:
+			return m, navigateTo(screenHome)
+		}
+	}
+	return m, nil
+}
+
+func (m SendModel) share(path string) (SendModel, tea.Cmd) {
+	if path == "" {
+		m.note = "Type the path of a file or folder, or drag one into this window."
+		return m, nil
+	}
+	m.state, m.note, m.copied = sendReading, "", ""
+	m.progress = node.Progress{Name: filepath.Base(path)}
+	var cmd tea.Cmd
+	m.job, cmd = startJob(func(ctx context.Context, report func(node.Progress)) (any, error) {
+		return m.node.Share(ctx, path, report)
+	})
 	return m, cmd
 }
 
-func (m SendModel) hashFile() tea.Cmd {
-	return func() tea.Msg {
-		path := m.meta.OriginalPath
-
-		if m.meta.IsArchive {
-			archivePath := archive.ArchivePath(path)
-			if err := archive.CompressFolder(path, archivePath); err != nil {
-				return hashDoneMsg{err: err}
-			}
-			path = archivePath
-		}
-
-		h, err := hash.HashFile(path)
-		if err != nil {
-			return hashDoneMsg{err: err}
-		}
-		return hashDoneMsg{fileHash: h}
-	}
-}
-
-func (m SendModel) startSeed() tea.Cmd {
-	return func() tea.Msg {
-		conn, err := net.Dial("tcp", m.relayAddr)
-		if err != nil {
-			return sendDoneMsg{err: fmt.Errorf("could not connect to relay: %w", err)}
-		}
-		defer conn.Close()
-
-		meta := m.meta
-		if meta.IsArchive {
-			archivePath := archive.ArchivePath(meta.OriginalPath)
-			newMeta, err := transfer.Inspect(archivePath)
-			if err != nil {
-				return sendDoneMsg{err: err}
-			}
-			newMeta.IsArchive = true
-			meta = newMeta
-		}
-
-		if err := transfer.SendFile(conn, meta); err != nil {
-			return sendDoneMsg{err: err}
-		}
-
-		return sendDoneMsg{bytes: meta.Size}
+// stop cancels a share in progress.
+func (m *SendModel) stop() {
+	if m.job != nil {
+		m.job.cancel()
+		m.job = nil
 	}
 }
 
 func (m SendModel) View() string {
-	header := styleTitle.Render("  [ Send ]") + "\n\n"
-	footer := "\n" + styleMuted.Render("  esc to go back  •  ctrl+c to quit")
-
+	s := title("Send")
 	switch m.state {
-	case sendStateInput:
-		prompt := stylePrompt.Render("  File or folder path:\n")
-		input := "  " + styleInput.Render(m.input.View())
-		return header + prompt + input + footer
-
-	case sendStateConfirm:
-		fileType := "File"
-		if m.meta.IsArchive {
-			fileType = "Folder → will archive as .tar.gz"
+	case sendInput:
+		s += stylePrompt.Render("  File or folder to share:") + "\n"
+		s += "  " + m.input.View() + "\n"
+		if m.note != "" {
+			s += "\n  " + styleMuted.Render(m.note) + "\n"
 		}
-		info := styleBox.Render(
-			styleMuted.Render("Name : ") + styleNormal.Render(m.meta.Filename) + "\n" +
-				styleMuted.Render("Size : ") + styleNormal.Render(m.meta.HumanSize()) + "\n" +
-				styleMuted.Render("Type : ") + styleNormal.Render(fileType),
-		)
-		prompt := stylePrompt.Render("  Send this? [y/n]: ") + m.confirm
-		return header + info + "\n" + prompt + footer
+		return s + help("enter share", "esc back")
 
-	case sendStateHashing:
-		return header + styleMuted.Render("  Computing file hash...") + footer
+	case sendReading:
+		p := m.progress
+		total := humanBytes(p.TotalBytes)
+		if p.Folder {
+			total = "about " + total // the archive's size is known only at the end
+		}
+		s += styleNormal.Render("  Preparing "+p.Name+"…") + "\n\n"
+		if p.TotalBytes > 0 {
+			s += "  " + bar(p.Bytes, p.TotalBytes) + "\n"
+			s += styleMuted.Render("  "+humanBytes(p.Bytes)+" of "+total) + "\n"
+		}
+		return s + help("esc stop")
 
-	case sendStateWaitingReceiver:
-		hashBox := styleBox.Render(
-			styleMuted.Render("Share this hash\n\n") +
-				styleOTP.Render(m.fileHash[:32]+"\n"+m.fileHash[32:]) + "\n\n" +
-				styleMuted.Render("Receiver enters this to download"),
-		)
-		return header + hashBox + "\n" + styleMuted.Render("  Seeding...") + footer
+	case sendShared:
+		size := humanBytes(m.manifest.TotalSize)
+		if m.manifest.IsArchive {
+			size = "folder, " + size
+		}
+		s += styleSuccess.Render("  ✓ Sharing "+node.DisplayName(m.manifest)) + styleMuted.Render(" ("+size+")") + "\n\n"
+		s += styleNormal.Render("  Give your friend this code:") + "\n\n"
+		s += "  " + styleCode.Render(m.manifest.FileHash) + "\n\n"
+		if m.copied != "" {
+			s += styleNormal.Render("  "+m.copied) + "\n\n"
+		}
+		if !m.online {
+			s += styleError.Render("  Parcel can't reach its server right now, so no one can find this file yet.") + "\n" +
+				styleMuted.Render("  It keeps trying while Parcel is open.") + "\n\n"
+		}
+		s += styleMuted.Render("  They can download it while Parcel is open here.") + "\n"
+		s += styleMuted.Render("  Stop sharing it any time in Seeds.") + "\n"
+		return s + help("c copy code", "enter done")
 
-	case sendStateTransferring:
-		return header + styleMuted.Render("  Transferring...") + footer
-
-	case sendStateDone:
-		msg := styleSuccess.Render("  ✓ Transfer complete!") + "\n" +
-			styleMuted.Render(fmt.Sprintf("  %d bytes sent", m.bytesSent)) + "\n\n" +
-			styleMuted.Render("  Press Enter to go back")
-		return header + msg + footer
-
-	case sendStateError:
-		msg := styleError.Render("  ✗ Error") + "\n" +
-			styleNormal.Render("  "+m.errorMsg) + "\n\n" +
-			styleMuted.Render("  Press Enter to go back")
-		return header + msg + footer
+	case sendFailed:
+		s += styleError.Render("  ✗ "+m.err) + "\n"
+		return s + help("enter try another", "esc back")
 	}
+	return s
+}
 
-	return header + footer
+// copyCode puts a code on the clipboard and says how it went.
+func copyCode(code string) string {
+	if err := writeClipboard(code); err != nil {
+		return "Couldn't copy it here: select the code with your mouse instead."
+	}
+	return "Copied."
+}
+
+// cleanPath turns typed or dropped text into a path. It removes the
+// quotes terminals put around paths with spaces, expands ~, and on Linux
+// and macOS undoes the backslashes a shell puts before spaces.
+func cleanPath(text string) string {
+	p := strings.TrimSpace(text)
+	if len(p) >= 2 && (p[0] == '"' || p[0] == '\'') && p[len(p)-1] == p[0] {
+		p = p[1 : len(p)-1]
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[1:])
+		}
+	}
+	if runtime.GOOS != "windows" && strings.Contains(p, `\`) {
+		if _, err := os.Stat(p); err != nil {
+			p = unescape(p)
+		}
+	}
+	return p
+}
+
+// unescape drops each backslash and keeps the character after it.
+func unescape(s string) string {
+	var b strings.Builder
+	escaped := false
+	for _, r := range s {
+		if r == '\\' && !escaped {
+			escaped = true
+			continue
+		}
+		escaped = false
+		b.WriteRune(r)
+	}
+	return b.String()
 }

@@ -1,5 +1,6 @@
 package protocol
 
+// v1 transfers through the relay, by one-time code
 const (
 	PacketHello            = "HELLO"
 	PacketAck              = "ACK"
@@ -11,20 +12,37 @@ const (
 	PacketOTPExpired       = "OTP_EXPIRED"
 	PacketOTPJoin          = "OTP_JOIN"
 	PacketOTPInvalid       = "OTP_INVALID"
+)
 
-	PacketAnnounce         = "ANNOUNCE"
-	PacketLookup           = "LOOKUP"
-	PacketPeerList         = "PEER_LIST"
+// tracker, and relayed peer connections
+const (
+	PacketRegister    = "REGISTER"
+	PacketChallenge   = "CHALLENGE"
+	PacketProof       = "PROOF"
+	PacketRegistered  = "REGISTERED"
+	PacketAnnounce    = "ANNOUNCE"
+	PacketWithdraw    = "WITHDRAW"
+	PacketIncoming    = "INCOMING"
+	PacketPing        = "PING"
+	PacketPong        = "PONG"
+	PacketLookup      = "LOOKUP"
+	PacketPeerList    = "PEER_LIST"
+	PacketError       = "ERROR"
+	PacketRelayDial   = "RELAY_DIAL"
+	PacketRelayAccept = "RELAY_ACCEPT"
+	PacketRelayReady  = "RELAY_READY"
+)
+
+// between peers, inside the encrypted session
+const (
 	PacketManifestRequest  = "MANIFEST_REQUEST"
 	PacketManifestResponse = "MANIFEST_RESPONSE"
 	PacketChunkRequest     = "CHUNK_REQUEST"
 	PacketChunkResponse    = "CHUNK_RESPONSE"
-	PacketChunkVerifyFail  = "CHUNK_VERIFY_FAIL"
-	PacketHave             = "HAVE"
-	PacketBitfield         = "BITFIELD"
+)
 
-	PacketSTUNRequest      = "STUN_REQUEST"
-	PacketSTUNResponse     = "STUN_RESPONSE"
-	PacketHolePunchReady   = "HOLE_PUNCH_READY"
-	PacketHolePunchConnect = "HOLE_PUNCH_CONNECT"
+// STUN, which the server answers but clients don't use yet
+const (
+	PacketSTUNRequest  = "STUN_REQUEST"
+	PacketSTUNResponse = "STUN_RESPONSE"
 )

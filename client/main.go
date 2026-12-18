@@ -1,14 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/zenmakek/parcel/client/config"
 	"github.com/zenmakek/parcel/client/identity"
+	"github.com/zenmakek/parcel/client/lock"
 	"github.com/zenmakek/parcel/client/logx"
+	"github.com/zenmakek/parcel/client/node"
 	"github.com/zenmakek/parcel/client/store"
 	"github.com/zenmakek/parcel/client/tui"
 )
@@ -18,50 +20,54 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
 		fmt.Println("Parcel", version)
-		os.Exit(0)
+		return
+	}
+	if err := run(); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("bad configuration: %w", err)
 	}
 
 	// logging is optional, so a failure here is only a warning
-	logs, err := openLog()
+	logs, err := logx.Init(cfg.LogDir())
 	if err != nil {
 		fmt.Println("warning: logging disabled:", err)
 	} else {
 		defer logs.Close()
 	}
+	logx.Printf("[parcel] version %s, server %s", version, cfg.TrackerAddr)
 
-	cfg, err := config.Load()
+	lk, err := lock.Acquire(cfg.LockPath())
+	if errors.Is(err, lock.ErrLocked) {
+		return errors.New("Parcel is already open in another window.\n" +
+			"To run a second copy, set PARCEL_HOME to another folder.")
+	}
 	if err != nil {
-		fmt.Println("bad configuration:", err)
-		os.Exit(1)
+		return err
 	}
-	logx.Printf("[parcel] version %s, relay %s", version, cfg.RelayAddr)
+	defer lk.Release()
 
-	id, err := identity.New()
+	id, err := identity.LoadFrom(cfg.IdentityDir())
 	if err != nil {
-		fmt.Println("failed to load identity:", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load identity: %w", err)
 	}
-
-	s, err := store.New()
+	s, err := store.NewAt(cfg.StoreDir())
 	if err != nil {
-		fmt.Println("failed to open store:", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to open store: %w", err)
 	}
-
-	storeSize, _ := s.StoreSize()
-
-	app := tui.NewApp(id.PeerID, storeSize, cfg.RelayAddr)
-	p := tea.NewProgram(app, tea.WithAltScreen())
-	if _, err := p.Run(); err != nil {
-		fmt.Println("error:", err)
-		os.Exit(1)
-	}
-}
-
-func openLog() (io.Closer, error) {
-	dir, err := logx.DefaultDir()
+	n, err := node.Open(cfg, id, s)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return logx.Init(dir)
+	defer n.Close()
+
+	p := tea.NewProgram(tui.NewApp(n, id.PeerID), tea.WithAltScreen())
+	_, err = p.Run()
+	return err
 }

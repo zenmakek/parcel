@@ -131,7 +131,7 @@ func (d *DHT) handleConn(conn net.Conn) {
 		}
 
 		d.mu.RLock()
-		addrs := d.announces[payload.FileHash]
+		addrs := d.announces[payload.LookupID]
 		d.mu.RUnlock()
 
 		peers := make([]protocol.PeerInfo, len(addrs))
@@ -140,7 +140,7 @@ func (d *DHT) handleConn(conn net.Conn) {
 		}
 
 		resp, _ := protocol.Encode(protocol.PacketPeerList, protocol.PeerListPayload{
-			FileHash: payload.FileHash,
+			LookupID: payload.LookupID,
 			Peers:    peers,
 		})
 		fmt.Fprint(conn, resp)
