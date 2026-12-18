@@ -1,18 +1,31 @@
 #!/bin/bash
-set -e
+# Installs Parcel on Linux or macOS from a GitHub release, after checking the
+# download against the release's checksums.txt.
+#
+#   curl -fsSL https://raw.githubusercontent.com/zenmakek/parcel/main/scripts/install.sh | bash
+#   curl -fsSL .../install.sh | bash -s -- v2.1.0     # a chosen version
+#
+# PARCEL_INSTALL_DIR picks the folder, /usr/local/bin by default.
+# PARCEL_API_URL and PARCEL_DOWNLOAD_URL point at another copy of the
+# releases, for tests and mirrors.
+set -euo pipefail
 
 REPO="zenmakek/parcel"
-INSTALL_DIR="/usr/local/bin"
-BINARY_NAME="parcel"
-GITHUB_API="https://api.github.com/repos/$REPO/releases/latest"
+API_URL="${PARCEL_API_URL:-https://api.github.com/repos/$REPO}"
+DOWNLOAD_URL="${PARCEL_DOWNLOAD_URL:-https://github.com/$REPO/releases/download}"
+INSTALL_DIR="${PARCEL_INSTALL_DIR:-/usr/local/bin}"
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
 MUTED='\033[0;37m'
 BOLD='\033[1m'
 RESET='\033[0m'
+
+info()    { echo -e "  ${CYAN}→${RESET} $1"; }
+success() { echo -e "  ${GREEN}✓${RESET} $1"; }
+warn()    { echo -e "  ${MUTED}!${RESET} $1"; }
+fail()    { echo -e "  ${RED}✗ Error:${RESET} $1" >&2; exit 1; }
 
 print_banner() {
     echo ""
@@ -28,90 +41,107 @@ print_banner() {
     echo ""
 }
 
-info()    { echo -e "  ${CYAN}→${RESET} $1"; }
-success() { echo -e "  ${GREEN}✓${RESET} $1"; }
-error()   { echo -e "  ${RED}✗ Error:${RESET} $1"; exit 1; }
+check_dependencies() {
+    for cmd in curl uname mktemp install; do
+        command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required but not installed."
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        SHA256="sha256sum"
+    elif command -v shasum >/dev/null 2>&1; then
+        SHA256="shasum -a 256"
+    else
+        fail "sha256sum or shasum is needed to check the download."
+    fi
+}
 
 detect_platform() {
-    OS="$(uname -s)"
-    ARCH="$(uname -m)"
-
-    case "$OS" in
-        Linux)  OS_NAME="linux" ;;
-        Darwin) OS_NAME="darwin" ;;
-        *)      error "Unsupported OS: $OS. Windows users please download manually from https://github.com/$REPO/releases" ;;
+    case "$(uname -s)" in
+        Linux)  OS="linux" ;;
+        Darwin) OS="darwin" ;;
+        *)      fail "This installer is for Linux and macOS. On Windows, download parcel-windows-amd64.exe from https://github.com/$REPO/releases" ;;
     esac
-
-    case "$ARCH" in
-        x86_64)  ARCH_NAME="amd64" ;;
-        aarch64) ARCH_NAME="arm64" ;;
-        arm64)   ARCH_NAME="arm64" ;;
-        *)       error "Unsupported architecture: $ARCH" ;;
+    case "$(uname -m)" in
+        x86_64|amd64)  ARCH="amd64" ;;
+        aarch64|arm64) ARCH="arm64" ;;
+        *)             fail "Unsupported processor: $(uname -m)" ;;
     esac
-
-    PLATFORM="${OS_NAME}-${ARCH_NAME}"
-    info "Detected platform: $PLATFORM"
+    BINARY="parcel-$OS-$ARCH"
+    info "Platform: $OS-$ARCH"
 }
 
-check_dependencies() {
-    for cmd in curl grep sed; do
-        if ! command -v "$cmd" &>/dev/null; then
-            error "$cmd is required but not installed."
-        fi
-    done
-}
-
-fetch_latest_version() {
-    info "Fetching latest release..."
-    VERSION=$(curl -fsSL "$GITHUB_API" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
-
+# choose_version sets VERSION to the one asked for, or the latest release.
+choose_version() {
+    VERSION="${1:-}"
     if [ -z "$VERSION" ]; then
-        error "Could not fetch latest version. Check your internet connection or visit https://github.com/$REPO/releases"
+        info "Finding the latest release..."
+        VERSION="$(curl -fsSL "$API_URL/releases/latest" 2>/dev/null |
+            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)" || true
+        [ -n "$VERSION" ] || fail "Couldn't find the latest release. Check your connection, or see https://github.com/$REPO/releases"
     fi
-
-    info "Latest version: $VERSION"
+    case "$VERSION" in
+        [0-9]*) VERSION="v$VERSION" ;;
+    esac
+    case "$VERSION" in
+        v[0-9]*) ;;
+        *) fail "\"$VERSION\" isn't a version. Versions look like v2.1.0." ;;
+    esac
+    info "Version: $VERSION"
 }
 
-download_binary() {
-    BINARY_FILE="parcel-${PLATFORM}"
-    DOWNLOAD_URL="https://github.com/$REPO/releases/download/$VERSION/$BINARY_FILE"
+download() {
+    TMP="$(mktemp -d "${TMPDIR:-/tmp}/parcel-install.XXXXXX")"
+    trap 'rm -rf "$TMP"' EXIT
 
-    info "Downloading $BINARY_FILE..."
+    info "Downloading $BINARY..."
+    curl -fsSL "$DOWNLOAD_URL/$VERSION/$BINARY" -o "$TMP/parcel" ||
+        fail "Couldn't download $BINARY for $VERSION. See https://github.com/$REPO/releases for the versions and platforms there are."
+}
 
-    TMP_FILE="$(mktemp)"
+verify() {
+    # releases before v2.1.0 were published without checksums
+    case "$VERSION" in
+        v1.*|v2.0.*)
+            warn "$VERSION has no checksums file, so the download can't be checked."
+            return
+            ;;
+    esac
 
-    if ! curl -fsSL --progress-bar "$DOWNLOAD_URL" -o "$TMP_FILE"; then
-        rm -f "$TMP_FILE"
-        error "Download failed. Check https://github.com/$REPO/releases for available binaries."
-    fi
-
-    chmod +x "$TMP_FILE"
-    echo "$TMP_FILE"
+    curl -fsSL "$DOWNLOAD_URL/$VERSION/checksums.txt" -o "$TMP/checksums.txt" ||
+        fail "Couldn't download checksums.txt for $VERSION."
+    expected="$(awk -v f="$BINARY" '$2 == f || $2 == "*" f { print $1 }' "$TMP/checksums.txt")"
+    [ -n "$expected" ] || fail "checksums.txt has no entry for $BINARY."
+    actual="$($SHA256 "$TMP/parcel" | awk '{ print $1 }')"
+    [ "$actual" = "$expected" ] || fail "The download doesn't match its checksum, so it wasn't installed. Please try again."
+    success "Checksum matches"
 }
 
 install_binary() {
-    TMP_FILE="$1"
-
-    if [ -w "$INSTALL_DIR" ]; then
-        mv "$TMP_FILE" "$INSTALL_DIR/$BINARY_NAME"
-    else
-        info "Requesting sudo to install to $INSTALL_DIR..."
-        sudo mv "$TMP_FILE" "$INSTALL_DIR/$BINARY_NAME"
+    SUDO=""
+    if ! mkdir -p "$INSTALL_DIR" 2>/dev/null || [ ! -w "$INSTALL_DIR" ]; then
+        command -v sudo >/dev/null 2>&1 ||
+            fail "Can't write to $INSTALL_DIR. Set PARCEL_INSTALL_DIR to a folder you own."
+        info "Asking for your password to install into $INSTALL_DIR..."
+        SUDO="sudo"
+        $SUDO mkdir -p "$INSTALL_DIR"
     fi
-
-    success "Installed to $INSTALL_DIR/$BINARY_NAME"
+    $SUDO install -m 755 "$TMP/parcel" "$INSTALL_DIR/parcel"
+    success "Installed Parcel $VERSION to $INSTALL_DIR/parcel"
 }
 
-verify_install() {
-    if command -v "$BINARY_NAME" &>/dev/null; then
-        success "Parcel $VERSION installed successfully"
-    else
-        echo ""
-        echo -e "  ${MUTED}Parcel was installed but '$BINARY_NAME' is not in your PATH.${RESET}"
-        echo -e "  ${MUTED}Add this to your ~/.bashrc or ~/.zshrc:${RESET}"
-        echo ""
-        echo -e "  export PATH=\"\$PATH:$INSTALL_DIR\""
-        echo ""
+check_path() {
+    case ":$PATH:" in
+        *":$INSTALL_DIR:"*) ;;
+        *)
+            echo ""
+            warn "$INSTALL_DIR is not in your PATH. Add this line to ~/.bashrc or ~/.zshrc:"
+            echo ""
+            echo "    export PATH=\"\$PATH:$INSTALL_DIR\""
+            return
+            ;;
+    esac
+    found="$(command -v parcel 2>/dev/null || true)"
+    if [ -n "$found" ] && [ "$found" != "$INSTALL_DIR/parcel" ]; then
+        warn "Another parcel at $found comes first in your PATH."
     fi
 }
 
@@ -119,11 +149,9 @@ print_next_steps() {
     echo ""
     echo -e "  ${BOLD}Get started:${RESET}"
     echo ""
-    echo -e "  ${CYAN}parcel${RESET}             open Parcel"
+    echo -e "  ${CYAN}parcel${RESET}    open Parcel, then choose Send or Receive"
     echo ""
-    echo -e "  ${MUTED}Files are saved to ~/Downloads by default.${RESET}"
-    echo -e "  ${MUTED}OTPs expire after 5 minutes.${RESET}"
-    echo ""
+    echo -e "  ${MUTED}Received files are saved to ~/Downloads.${RESET}"
     echo -e "  ${MUTED}Docs: https://github.com/$REPO${RESET}"
     echo ""
 }
@@ -132,11 +160,12 @@ main() {
     print_banner
     check_dependencies
     detect_platform
-    fetch_latest_version
-    TMP_FILE=$(download_binary)
-    install_binary "$TMP_FILE"
-    verify_install
+    choose_version "$@"
+    download
+    verify
+    install_binary
+    check_path
     print_next_steps
 }
 
-main
+main "$@"

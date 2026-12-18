@@ -1,16 +1,38 @@
 [Unit]
-Description=Parcel Relay + Tracker + STUN Server
+Description=Parcel server (tracker, relay and STUN)
 After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/opt/parcel
 ExecStart=/opt/parcel/parcel-server
 Restart=always
 RestartSec=5
 Environment=PARCEL_HOST=0.0.0.0
 Environment=PARCEL_PORT=8080
+LimitNOFILE=65536
+
+# Run as a user systemd creates for the service, with no privileges and a
+# read-only view of the system. The server writes no files.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target

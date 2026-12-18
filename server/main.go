@@ -15,7 +15,15 @@ import (
 // maxConnsPerIP is how many connections one IP may hold, across all servers.
 const maxConnsPerIP = 128
 
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		fmt.Println("parcel-server", version)
+		return
+	}
+
 	host := env("PARCEL_HOST", "0.0.0.0")
 	conns := limit.NewCounter(maxConnsPerIP)
 	tr := tracker.New()
@@ -40,6 +48,9 @@ func main() {
 		}
 		listeners[i] = limit.Listener(ln, conns)
 	}
+
+	fmt.Printf("[parcel] server %s: tracker port %s, relay port %s, stun port %s\n",
+		version, servers[0].port, servers[1].port, servers[2].port)
 
 	stopped := make(chan error)
 	for i, s := range servers {
